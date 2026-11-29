@@ -11,7 +11,54 @@ import (
 
 // AlignHTML maps converter output to code-point ranges in the original HTML.
 func AlignHTML(data []byte, markdown string) ([]types.SourceBlock, error) {
-	return Align(markdown, htmlTextUnits(data)), nil
+	units := htmlTextUnits(data)
+	offset := 0
+	// The HTML converter prepends <title> before an identical body H1.
+	// Exclude only that known metadata paragraph from alignment; otherwise
+	// the duplicate makes the real visible heading look ambiguous.
+	title := htmlDocumentTitle(data)
+	if split := strings.Index(markdown, "\n\n"); split >= 0 && len(units) > 0 && title != "" {
+		rest := markdown[split+2:]
+		heading := strings.SplitN(rest, "\n\n", 2)[0]
+		key := normalizeKey(title)
+		if normalizeMarkdown(markdown[:split]).text == key &&
+			strings.HasPrefix(strings.TrimSpace(heading), "# ") &&
+			normalizeMarkdown(heading).text == key && normalizeKey(units[0].Text) == key {
+			offset = utf8.RuneCountInString(markdown[:split+2])
+			markdown = rest
+		}
+	}
+	blocks := Align(markdown, units)
+	for i := range blocks {
+		blocks[i].Start += offset
+		blocks[i].End += offset
+	}
+	return blocks, nil
+}
+
+func htmlDocumentTitle(data []byte) string {
+	tokenizer := html.NewTokenizer(bytes.NewReader(data))
+	inTitle := false
+	var title strings.Builder
+	for {
+		kind := tokenizer.Next()
+		if kind == html.ErrorToken {
+			return ""
+		}
+		token := tokenizer.Token()
+		if kind == html.StartTagToken && token.Data == "title" {
+			inTitle = true
+		}
+		if kind == html.EndTagToken && token.Data == "title" {
+			return title.String()
+		}
+		if kind == html.StartTagToken && token.Data == "body" {
+			return ""
+		}
+		if kind == html.TextToken && inTitle {
+			title.WriteString(token.Data)
+		}
+	}
 }
 
 func htmlTextUnits(data []byte) []Unit {

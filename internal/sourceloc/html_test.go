@@ -68,3 +68,25 @@ func TestAlignHTMLOmittedHeadCloseAndLiteralLessThan(t *testing.T) {
 		}
 	}
 }
+
+func TestAlignHTMLDoesNotLoseVisibleHeadingWhenParserPrependsTitle(t *testing.T) {
+	original := []byte(`<html><head><title>测试数据管理办法</title></head><body><h1>测试数据管理办法</h1><p>独立正文段落。</p></body></html>`)
+	markdown := "测试数据管理办法\n\n# 测试数据管理办法\n\n独立正文段落。"
+	blocks, err := AlignHTML(original, markdown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, b := range blocks {
+		text := string([]rune(string(original))[b.Locator.Start:b.Locator.End])
+		if text == "测试数据管理办法" {
+			found = true
+			if b.Start < len([]rune("测试数据管理办法\n\n")) {
+				t.Fatal("metadata title must not steal the body heading")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("visible body heading lost its locator")
+	}
+}
