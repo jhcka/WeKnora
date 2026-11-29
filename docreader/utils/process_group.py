@@ -8,7 +8,6 @@ import os
 import selectors
 import signal
 import subprocess
-import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -16,7 +15,6 @@ from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
 _REAL_POPEN = subprocess.Popen
-_REAL_KILLPG = getattr(os, "killpg", None)
 
 
 class ProcessShutdownError(RuntimeError):
@@ -186,43 +184,11 @@ def _is_esrch(exc: OSError) -> bool:
     return isinstance(exc, ProcessLookupError) or getattr(exc, "errno", None) == errno.ESRCH
 
 
-def _is_darwin_zombie_empty_group(
-    proc: Optional[subprocess.Popen],
-    pgid: int,
-    exc: OSError,
-    killpg_call: Callable[[int, int], None],
-) -> bool:
-    """On Darwin/XNU, killpg() returns EPERM when only our unreaped zombie leader remains."""
-    if (
-        sys.platform != "darwin"
-        or _REAL_KILLPG is None
-        or killpg_call is not _REAL_KILLPG
-        or not isinstance(proc, _REAL_POPEN)
-        or getattr(exc, "errno", None) != errno.EPERM
-    ):
-        return False
-    try:
-        exited = (
-            os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-            is not None
-        )
-    except OSError:
-        return False
-    if not exited:
-        return False
-    try:
-        _REAL_KILLPG(pgid, 0)
-        return False
-    except OSError as probe_exc:
-        return getattr(probe_exc, "errno", None) == errno.EPERM
-
-
 def signal_process_group(
     pgid: int,
     sig: int,
     *,
     killpg_fn: Optional[Callable[[int, int], None]] = None,
-    process: Optional[subprocess.Popen] = None,
 ) -> SignalResult:
     """Send sig to pgid and distinguish ESRCH (already gone) from real errors."""
     if pgid <= 0:
@@ -232,10 +198,7 @@ def signal_process_group(
         killpg_call(pgid, sig)
         return SignalResult(ok=True)
     except OSError as exc:
-        if _is_esrch(exc) or (
-            sig == signal.SIGKILL
-            and _is_darwin_zombie_empty_group(process, pgid, exc, killpg_call)
-        ):
+        if _is_esrch(exc):
             return SignalResult(ok=True, not_found=True)
         logger.warning(
             "Failed to signal process group %s with signal %s: %s",
@@ -343,22 +306,16 @@ def _terminate_and_reap_locked(
         if not res.ok and res.error is not None:
             signal_errors.append(res.error)
     elif immediate_kill or grace_period <= 0:
-        res = signal_process_group(
-            pgid, signal.SIGKILL, killpg_fn=killpg_fn, process=proc
-        )
+        res = signal_process_group(pgid, signal.SIGKILL, killpg_fn=killpg_fn)
         if not res.ok and res.error is not None:
             signal_errors.append(res.error)
     else:
-        term_res = signal_process_group(
-            pgid, signal.SIGTERM, killpg_fn=killpg_fn, process=proc
-        )
+        term_res = signal_process_group(pgid, signal.SIGTERM, killpg_fn=killpg_fn)
         if not term_res.ok and term_res.error is not None:
             signal_errors.append(term_res.error)
         sleep_call(grace_period)
         if not owned.is_reaped_locked():
-            kill_res = signal_process_group(
-                pgid, signal.SIGKILL, killpg_fn=killpg_fn, process=proc
-            )
+            kill_res = signal_process_group(pgid, signal.SIGKILL, killpg_fn=killpg_fn)
             if not kill_res.ok and kill_res.error is not None:
                 signal_errors.append(kill_res.error)
 

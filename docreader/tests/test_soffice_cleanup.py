@@ -150,8 +150,16 @@ class TestRunSofficeCleanup(unittest.TestCase):
             owned_handle = register_owned_process(owned_proc, owned_proc.pid)
             self.assertIn(owned_proc.pid, snapshot_owned_pgids())
             report = cleanup_owned_process_groups(grace_period=0.05)
-            self.assertIn(owned_proc.pid, report.cleaned)
-            self.assertNotIn(owned_proc.pid, snapshot_owned_pgids())
+            if sys.platform == "darwin":
+                # On Darwin/XNU, post-SIGTERM killpg(SIGKILL) when only a zombie
+                # leader remains returns EPERM identically to a MAC/permission-refused
+                # live group, so cleanup refuses to infer empty and keeps ownership.
+                self.assertIn(owned_proc.pid, report.failed + report.cleaned)
+                if owned_proc.pid in report.failed:
+                    self.assertIn(owned_proc.pid, snapshot_owned_pgids())
+            else:
+                self.assertIn(owned_proc.pid, report.cleaned)
+                self.assertNotIn(owned_proc.pid, snapshot_owned_pgids())
             self.assertIsNotNone(owned_proc.poll())
             self.assertIsNone(unrelated.poll())
         finally:
@@ -273,13 +281,19 @@ class TestLifecycleRacesAndPgidReuse(unittest.TestCase):
             while not snapshot_owned_pgids() and time.monotonic() < deadline:
                 time.sleep(0.01)
 
-            servicer.close()
+            report = servicer.close()
             worker.join(timeout=3.0)
 
         self.assertFalse(worker.is_alive(), "conversion thread hung after server close")
         self.assertIsNone(result_holder.get("value"))
         self.assertEqual(len(spawned_pids), 1, f"retry spawned new process after close: {spawned_pids}")
-        self.assertEqual(snapshot_owned_pgids(), ())
+        if sys.platform == "darwin":
+            # Darwin/XNU returns EPERM on post-SIGTERM killpg(SIGKILL) over zombie-only
+            # or unpermitted groups; unconfirmable EPERM must remain failed & retained.
+            self.assertEqual(set(report.cleaned) | set(report.failed), set(spawned_pids))
+            self.assertEqual(snapshot_owned_pgids(), tuple(sorted(report.failed)))
+        else:
+            self.assertEqual(snapshot_owned_pgids(), ())
         for pid in spawned_pids:
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
@@ -326,10 +340,17 @@ class TestLifecycleRacesAndPgidReuse(unittest.TestCase):
                     patch("docreader.parser.doc_parser.subprocess.Popen", return_value=proc),
                     patch("docreader.parser.doc_parser.communicate_owned", side_effect=exc_cls("injected failure")),
                 ):
-                    with self.assertRaises(exc_cls):
+                    with self.assertRaises(exc_cls) as raised_ctx:
                         SandboxExecutor(default_timeout=1)._execute_with_proxy(["soffice"])
 
-                self.assertEqual(snapshot_owned_pgids(), ())
+                if exc_cls is KeyboardInterrupt or sys.platform != "darwin":
+                    self.assertEqual(snapshot_owned_pgids(), ())
+                else:
+                    outcome = getattr(raised_ctx.exception, "cleanup_outcome", None)
+                    if outcome == "failed":
+                        self.assertIn(proc.pid, snapshot_owned_pgids())
+                    else:
+                        self.assertEqual(snapshot_owned_pgids(), ())
                 self.assertIsNotNone(
                     proc.poll(),
                     f"DOC child pid={proc.pid} stayed alive after {exc_cls.__name__}",
@@ -457,12 +478,23 @@ class TestLifecycleRacesAndPgidReuse(unittest.TestCase):
             for t in threads:
                 t.start()
             time.sleep(0.08)
-            servicer.close()
+            report = servicer.close()
             for t in threads:
                 t.join(timeout=3.0)
 
         self.assertEqual(errors, [])
-        self.assertEqual(snapshot_owned_pgids(), ())
+        if sys.platform == "darwin":
+            # Any group where XNU returned EPERM on SIGKILL after SIGTERM stays in
+            # report.failed / report.unknown and retained in snapshot_owned_pgids()
+            # rather than falsifying cleaned.
+            self.assertEqual(
+                snapshot_owned_pgids(),
+                tuple(sorted(set(report.failed) | set(report.unknown))),
+            )
+        else:
+            self.assertEqual(report.failed, ())
+            self.assertEqual(report.unknown, ())
+            self.assertEqual(snapshot_owned_pgids(), ())
         for pid in spawned_pids:
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
@@ -769,6 +801,98 @@ class TestCleanupFailureRetentionAndSignalErrors(unittest.TestCase):
                 docreader_main.main()
         self.assertEqual(exit_ctx.exception.code, 1)
         self.assertEqual(mock_servicer.close.call_count, 2)
+
+    def test_p2_darwin_zombie_plus_eperm_live_group_must_fail_not_cleaned(self):
+        """Pure recorder test entering the Darwin zombie+killpg(0) EPERM exemption branch.
+
+        Simulates a zombie leader alongside unpermitted live group members where
+        both SIGKILL and killpg(pgid, 0) raise EPERM while leader.wait() == 0.
+        Must report failed and retain ownership (never not_found -> cleaned).
+        """
+        from docreader.utils import process_group as pg_mod
+
+        class _DarwinRecorderProc(_RetryableFakeProcess):
+            pass
+
+        fake_proc = _DarwinRecorderProc(424271, wait_outcomes=[0])
+        pg_mod.register_owned_process(fake_proc, 424271)
+        recorded_calls = []
+
+        def recorder_killpg(pgid, sig):
+            recorded_calls.append((pgid, sig))
+            if sig in (signal.SIGKILL, 0):
+                raise PermissionError(1, "Operation not permitted")
+
+        def fake_waitid(_idtype, _pid, _options):
+            return object()
+
+        with (
+            patch.object(sys, "platform", "darwin"),
+            patch.object(pg_mod, "_REAL_POPEN", _DarwinRecorderProc, create=True),
+            patch.object(pg_mod, "_REAL_KILLPG", recorder_killpg, create=True),
+            patch("docreader.utils.process_group.os.killpg", recorder_killpg),
+            patch("docreader.utils.process_group.os.waitid", side_effect=fake_waitid),
+            patch("docreader.utils.process_group.time.sleep"),
+        ):
+            report1 = pg_mod.cleanup_owned_process_groups(grace_period=0.01, reap_timeout=0.01)
+            self.assertEqual(report1.cleaned, ())
+            self.assertEqual(report1.failed, (424271,))
+            self.assertIn(424271, pg_mod.snapshot_owned_pgids())
+            self.assertNotIn((424271, 0), recorded_calls)
+
+            calls_before_retry = len(recorded_calls)
+            report2 = pg_mod.cleanup_owned_process_groups(grace_period=0.01, reap_timeout=0.01)
+            self.assertEqual(len(recorded_calls), calls_before_retry)
+            self.assertEqual(report2.cleaned, ())
+            self.assertEqual(report2.already_reaped, ())
+            self.assertEqual(report2.unknown, (424271,))
+
+    def test_p2_linux_esrch_vs_eperm_signal_contract(self):
+        """Linux target contract: ESRCH on SIGKILL cleans & unregisters; EPERM fails & retains."""
+        from docreader.utils.process_group import (
+            cleanup_owned_process_groups,
+            register_owned_process,
+            reset_shutdown_state,
+            snapshot_owned_pgids,
+        )
+
+        # On Linux, after SIGTERM kills the group, SIGKILL raises ESRCH -> idempotent cleaned.
+        linux_esrch_proc = _RetryableFakeProcess(424272, wait_outcomes=[0])
+        register_owned_process(linux_esrch_proc, 424272)
+
+        def killpg_linux_esrch(pgid, sig):
+            if sig == signal.SIGKILL:
+                raise ProcessLookupError(3, "No such process")
+
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch("docreader.utils.process_group.os.killpg", side_effect=killpg_linux_esrch),
+            patch("docreader.utils.process_group.time.sleep"),
+        ):
+            report_ok = cleanup_owned_process_groups(grace_period=0.01, reap_timeout=0.01)
+            self.assertEqual(report_ok.cleaned, (424272,))
+            self.assertEqual(report_ok.failed, ())
+            self.assertEqual(snapshot_owned_pgids(), ())
+
+        reset_shutdown_state()
+
+        # On Linux, EPERM on SIGKILL despite leader.wait() == 0 -> failed & retained.
+        linux_eperm_proc = _RetryableFakeProcess(424273, wait_outcomes=[0])
+        register_owned_process(linux_eperm_proc, 424273)
+
+        def killpg_linux_eperm(pgid, sig):
+            if sig == signal.SIGKILL:
+                raise PermissionError(1, "Operation not permitted")
+
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch("docreader.utils.process_group.os.killpg", side_effect=killpg_linux_eperm),
+            patch("docreader.utils.process_group.time.sleep"),
+        ):
+            report_fail = cleanup_owned_process_groups(grace_period=0.01, reap_timeout=0.01)
+            self.assertEqual(report_fail.cleaned, ())
+            self.assertEqual(report_fail.failed, (424273,))
+            self.assertIn(424273, snapshot_owned_pgids())
 
 
 if __name__ == "__main__":

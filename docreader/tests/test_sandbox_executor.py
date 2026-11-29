@@ -26,6 +26,8 @@ def _mock_process(pid=4321):
 
 @unittest.skipUnless(os.name == "posix", "process-group cleanup is POSIX-specific")
 class TestSandboxExecutorProcessGroup(unittest.TestCase):
+    def tearDown(self):
+        reset_shutdown_state()
     def test_timeout_kills_whole_process_group(self):
         """A timed-out command must terminate its parent and descendants."""
         with tempfile.TemporaryDirectory() as temp_dir:
