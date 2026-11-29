@@ -1,7 +1,9 @@
 # Server configuration
 server:
   port: 8080
-  host: "0.0.0.0"
+  # Loopback only: Weku is a single-user local deployment and must not be
+  # reachable from the LAN. Override SERVER_HOST for a shared deployment.
+  host: "127.0.0.1"
 
 # Conversation service configuration
 # NOTE: Prompt content is resolved from prompt_templates/ YAML files via xxx_id fields.

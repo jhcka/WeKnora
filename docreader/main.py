@@ -421,10 +421,10 @@ def main():
         sys.exit(1)
 
     if tls_credentials:
-        server.add_secure_port(f"[::]:{CONFIG.grpc_port}", tls_credentials)
+        server.add_secure_port(f"{CONFIG.grpc_bind_addr}:{CONFIG.grpc_port}", tls_credentials)
         logger.info("Server starting on port %d with TLS", CONFIG.grpc_port)
     else:
-        server.add_insecure_port(f"[::]:{CONFIG.grpc_port}")
+        server.add_insecure_port(f"{CONFIG.grpc_bind_addr}:{CONFIG.grpc_port}")
         logger.warning(
             "Server starting on port %d WITHOUT TLS (insecure mode)", CONFIG.grpc_port
         )
