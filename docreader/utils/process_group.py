@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import selectors
 import signal
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -14,10 +16,37 @@ from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
 _REAL_POPEN = subprocess.Popen
+_REAL_KILLPG = getattr(os, "killpg", None)
 
 
 class ProcessShutdownError(RuntimeError):
     """Raised when Docreader is shutting down and refuses/aborts child work."""
+
+
+class ProcessCleanupError(RuntimeError):
+    """Raised when owned child process-group cleanup fails or remains unconfirmed."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        outcome: str,
+        pgid: Optional[int] = None,
+        cause: Optional[BaseException] = None,
+    ) -> None:
+        super().__init__(message)
+        self.outcome = outcome
+        self.pgid = pgid
+        self.cause = cause
+
+
+@dataclass(frozen=True)
+class SignalResult:
+    """Explicit result of signaling a child process group or process."""
+
+    ok: bool
+    not_found: bool = False
+    error: Optional[OSError] = None
 
 
 @dataclass(eq=False)
@@ -29,6 +58,8 @@ class OwnedProcessGroup:
     lock: threading.Lock = field(default_factory=threading.Lock)
     reaped: bool = False
     unregistered: bool = False
+    last_signal_error: Optional[OSError] = None
+    last_outcome: Optional[str] = None
 
     def is_reaped_locked(self) -> bool:
         return self.reaped or getattr(self.process, "returncode", None) is not None
@@ -123,7 +154,9 @@ def register_owned_process(
     with _REGISTRY_LOCK:
         if _SHUTTING_DOWN:
             with owned.lock:
-                _terminate_and_reap_locked(owned, immediate_kill=True)
+                outcome = _terminate_and_reap_locked(owned, immediate_kill=True)
+            if outcome in ("failed", "unknown_unreaped"):
+                _OWNED_GROUPS[id(owned)] = owned
             raise ProcessShutdownError("Docreader server is shutting down")
         _OWNED_GROUPS[id(owned)] = owned
         return owned
@@ -138,25 +171,94 @@ def unregister_owned_process(owned: Optional[OwnedProcessGroup]) -> None:
 
 
 def snapshot_owned_pgids() -> tuple[int, ...]:
-    """Return active owned PGIDs (only entries whose process handle is still registered)."""
+    """Return owned PGIDs still retained in the registry (including unconfirmed ones)."""
     with _REGISTRY_LOCK:
         return tuple(
             sorted(
                 g.pgid
                 for g in _OWNED_GROUPS.values()
-                if g.pgid is not None and not g.reaped
+                if g.pgid is not None
             )
         )
 
 
-def signal_process_group(pgid: int, sig: int) -> None:
-    """Send sig to pgid without touching unrelated process groups."""
-    if pgid <= 0:
-        return
+def _is_esrch(exc: OSError) -> bool:
+    return isinstance(exc, ProcessLookupError) or getattr(exc, "errno", None) == errno.ESRCH
+
+
+def _is_darwin_zombie_empty_group(
+    proc: Optional[subprocess.Popen],
+    pgid: int,
+    exc: OSError,
+    killpg_call: Callable[[int, int], None],
+) -> bool:
+    """On Darwin/XNU, killpg() returns EPERM when only our unreaped zombie leader remains."""
+    if (
+        sys.platform != "darwin"
+        or _REAL_KILLPG is None
+        or killpg_call is not _REAL_KILLPG
+        or not isinstance(proc, _REAL_POPEN)
+        or getattr(exc, "errno", None) != errno.EPERM
+    ):
+        return False
     try:
-        os.killpg(pgid, sig)
+        exited = (
+            os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            is not None
+        )
     except OSError:
-        pass
+        return False
+    if not exited:
+        return False
+    try:
+        _REAL_KILLPG(pgid, 0)
+        return False
+    except OSError as probe_exc:
+        return getattr(probe_exc, "errno", None) == errno.EPERM
+
+
+def signal_process_group(
+    pgid: int,
+    sig: int,
+    *,
+    killpg_fn: Optional[Callable[[int, int], None]] = None,
+    process: Optional[subprocess.Popen] = None,
+) -> SignalResult:
+    """Send sig to pgid and distinguish ESRCH (already gone) from real errors."""
+    if pgid <= 0:
+        return SignalResult(ok=False, error=OSError(errno.EINVAL, f"Invalid pgid: {pgid}"))
+    killpg_call = os.killpg if killpg_fn is None else killpg_fn
+    try:
+        killpg_call(pgid, sig)
+        return SignalResult(ok=True)
+    except OSError as exc:
+        if _is_esrch(exc) or (
+            sig == signal.SIGKILL
+            and _is_darwin_zombie_empty_group(process, pgid, exc, killpg_call)
+        ):
+            return SignalResult(ok=True, not_found=True)
+        logger.warning(
+            "Failed to signal process group %s with signal %s: %s",
+            pgid,
+            sig,
+            exc,
+        )
+        return SignalResult(ok=False, error=exc)
+
+
+def _signal_direct_process(process: subprocess.Popen) -> SignalResult:
+    try:
+        process.kill()
+        return SignalResult(ok=True)
+    except OSError as exc:
+        if _is_esrch(exc):
+            return SignalResult(ok=True, not_found=True)
+        logger.warning(
+            "Failed to kill child process pid=%s: %s",
+            getattr(process, "pid", "unknown"),
+            exc,
+        )
+        return SignalResult(ok=False, error=exc)
 
 
 def close_process_pipes(process: subprocess.Popen) -> None:
@@ -168,19 +270,19 @@ def close_process_pipes(process: subprocess.Popen) -> None:
                 pass
 
 
-def reap_and_close_pipes(
+def _reap_and_close_pipes_with_error(
     process: subprocess.Popen, reap_timeout: float = 1.0
-) -> bool:
-    """Wait boundedly for the direct child and close pipes without draining EOF."""
+) -> tuple[bool, Optional[OSError]]:
+    """Wait boundedly for the direct child, surface non-ESRCH kill errors, and close pipes."""
     reaped = False
+    kill_error: Optional[OSError] = None
     try:
         process.wait(timeout=reap_timeout)
         reaped = True
     except subprocess.TimeoutExpired:
-        try:
-            process.kill()
-        except OSError:
-            pass
+        kill_res = _signal_direct_process(process)
+        if not kill_res.ok:
+            kill_error = kill_res.error
         try:
             process.wait(timeout=reap_timeout)
             reaped = True
@@ -191,6 +293,14 @@ def reap_and_close_pipes(
             )
     finally:
         close_process_pipes(process)
+    return reaped, kill_error
+
+
+def reap_and_close_pipes(
+    process: subprocess.Popen, reap_timeout: float = 1.0
+) -> bool:
+    """Wait boundedly for the direct child and close pipes without draining EOF."""
+    reaped, _ = _reap_and_close_pipes_with_error(process, reap_timeout=reap_timeout)
     return reaped
 
 
@@ -200,43 +310,80 @@ def _terminate_and_reap_locked(
     grace_period: float = 0.5,
     reap_timeout: float = 1.0,
     immediate_kill: bool = False,
+    killpg_fn: Optional[Callable[[int, int], None]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+    is_posix: Optional[bool] = None,
 ) -> str:
-    """Terminate an un-reaped owned process group under owned.lock.
+    """Signal and reap an owned process group under owned.lock.
 
-    Never calls process.wait() between SIGTERM and SIGKILL, and never signals
-    pgid if the leader has already been reaped (preventing PID/PGID reuse
-    from signaling an unrelated foreign generation).
+    Retains ownership when cleanup fails or cannot be confirmed so retries or
+    close() callers observe it; never re-signals a numeric PGID once the leader
+    has already been reaped after a prior signaling failure.
     """
     proc = owned.process
     pgid = owned.pgid
+    if is_posix is False:
+        pgid = None
+    sleep_call = time.sleep if sleep_fn is None else sleep_fn
 
     if owned.is_reaped_locked():
+        if owned.last_signal_error is not None:
+            close_process_pipes(proc)
+            owned.last_outcome = "unknown_unreaped"
+            return "unknown_unreaped"
         owned.reaped = True
+        owned.last_outcome = "already_reaped"
         close_process_pipes(proc)
         unregister_owned_process(owned)
         return "already_reaped"
 
-    try:
-        if pgid is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        elif immediate_kill or grace_period <= 0:
-            signal_process_group(pgid, signal.SIGKILL)
-        else:
-            signal_process_group(pgid, signal.SIGTERM)
-            time.sleep(grace_period)
-            if not owned.is_reaped_locked():
-                signal_process_group(pgid, signal.SIGKILL)
+    signal_errors: list[OSError] = []
+    if pgid is None:
+        res = _signal_direct_process(proc)
+        if not res.ok and res.error is not None:
+            signal_errors.append(res.error)
+    elif immediate_kill or grace_period <= 0:
+        res = signal_process_group(
+            pgid, signal.SIGKILL, killpg_fn=killpg_fn, process=proc
+        )
+        if not res.ok and res.error is not None:
+            signal_errors.append(res.error)
+    else:
+        term_res = signal_process_group(
+            pgid, signal.SIGTERM, killpg_fn=killpg_fn, process=proc
+        )
+        if not term_res.ok and term_res.error is not None:
+            signal_errors.append(term_res.error)
+        sleep_call(grace_period)
+        if not owned.is_reaped_locked():
+            kill_res = signal_process_group(
+                pgid, signal.SIGKILL, killpg_fn=killpg_fn, process=proc
+            )
+            if not kill_res.ok and kill_res.error is not None:
+                signal_errors.append(kill_res.error)
 
-        reaped = reap_and_close_pipes(proc, reap_timeout=reap_timeout)
-        if reaped or getattr(proc, "returncode", None) is not None:
-            owned.reaped = True
-            return "cleaned"
-        return "unknown_unreaped"
-    finally:
+    reaped, reap_signal_err = _reap_and_close_pipes_with_error(
+        proc, reap_timeout=reap_timeout
+    )
+    if reap_signal_err is not None:
+        signal_errors.append(reap_signal_err)
+
+    if reaped or getattr(proc, "returncode", None) is not None:
+        owned.reaped = True
+
+    if signal_errors:
+        owned.last_signal_error = signal_errors[-1]
+        owned.last_outcome = "failed"
+        return "failed"
+
+    if owned.reaped:
+        owned.last_signal_error = None
+        owned.last_outcome = "cleaned"
         unregister_owned_process(owned)
+        return "cleaned"
+
+    owned.last_outcome = "unknown_unreaped"
+    return "unknown_unreaped"
 
 
 def terminate_and_reap(
@@ -264,6 +411,9 @@ def terminate_and_reap_owned(
     grace_period: float = 0.5,
     reap_timeout: float = 1.0,
     immediate_kill: bool = False,
+    killpg_fn: Optional[Callable[[int, int], None]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+    is_posix: Optional[bool] = None,
 ) -> str:
     with owned.lock:
         return _terminate_and_reap_locked(
@@ -271,7 +421,61 @@ def terminate_and_reap_owned(
             grace_period=grace_period,
             reap_timeout=reap_timeout,
             immediate_kill=immediate_kill,
+            killpg_fn=killpg_fn,
+            sleep_fn=sleep_fn,
+            is_posix=is_posix,
         )
+
+
+def cleanup_failed_owned(
+    owned: OwnedProcessGroup,
+    *,
+    grace_period: float = 0.5,
+    reap_timeout: float = 1.0,
+    immediate_kill: bool = False,
+    killpg_fn: Optional[Callable[[int, int], None]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+    is_posix: Optional[bool] = None,
+) -> Optional[ProcessCleanupError]:
+    """Terminate an owned process group on error/timeout and return ProcessCleanupError if incomplete."""
+    outcome = terminate_and_reap_owned(
+        owned,
+        grace_period=grace_period,
+        reap_timeout=reap_timeout,
+        immediate_kill=immediate_kill,
+        killpg_fn=killpg_fn,
+        sleep_fn=sleep_fn,
+        is_posix=is_posix,
+    )
+    if outcome in ("cleaned", "already_reaped"):
+        return None
+    return ProcessCleanupError(
+        f"Owned process cleanup incomplete (pgid={owned.pgid}, outcome={outcome})",
+        outcome=outcome,
+        pgid=owned.pgid,
+        cause=owned.last_signal_error,
+    )
+
+
+def attach_cleanup_error(
+    exc: BaseException, cleanup_err: Optional[ProcessCleanupError]
+) -> BaseException:
+    """Attach explicit cleanup failure metadata onto a raised exception."""
+    if cleanup_err is None:
+        return exc
+    setattr(exc, "cleanup_outcome", cleanup_err.outcome)
+    setattr(exc, "cleanup_error", cleanup_err)
+    if exc.__cause__ is None:
+        exc.__cause__ = cleanup_err
+    return exc
+
+
+def has_cleanup_error(exc: BaseException) -> bool:
+    """Return True if exc is or carries an unconfirmed/failed cleanup error."""
+    return isinstance(exc, ProcessCleanupError) or (
+        getattr(exc, "cleanup_error", None) is not None
+        or isinstance(getattr(exc, "__cause__", None), ProcessCleanupError)
+    )
 
 
 def communicate_owned(
@@ -398,6 +602,8 @@ def cleanup_owned_process_groups(
             cleaned.append(pid_label)
         elif outcome == "already_reaped":
             already_reaped.append(pid_label)
+        elif outcome == "failed":
+            failed.append(pid_label)
         else:
             unknown.append(pid_label)
 

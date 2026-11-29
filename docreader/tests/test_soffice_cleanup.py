@@ -468,5 +468,308 @@ class TestLifecycleRacesAndPgidReuse(unittest.TestCase):
                 os.kill(pid, 0)
 
 
+class _RetryableFakeProcess:
+    """In-memory subprocess.Popen double whose wait() behavior can change per call."""
+
+    def __init__(self, pid: int, *, wait_outcomes=None, communicate_exc=None):
+        self.pid = pid
+        self.returncode = None
+        self.stdout = _FakePipe()
+        self.stderr = _FakePipe()
+        self._wait_outcomes = list(wait_outcomes or [0])
+        self._communicate_exc = communicate_exc
+        self.wait_calls = 0
+
+    def communicate(self, timeout=None):
+        if self._communicate_exc is not None:
+            raise self._communicate_exc
+        return b"", b""
+
+    def wait(self, timeout=None):
+        self.wait_calls += 1
+        outcome = self._wait_outcomes.pop(0) if len(self._wait_outcomes) > 1 else self._wait_outcomes[0]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        self.returncode = outcome
+        return outcome
+
+    def kill(self):
+        pass
+
+
+@unittest.skipUnless(os.name == "posix", "process-group cleanup is POSIX-specific")
+class TestCleanupFailureRetentionAndSignalErrors(unittest.TestCase):
+    def tearDown(self):
+        from docreader.utils.process_group import reset_shutdown_state
+
+        reset_shutdown_state()
+
+    def test_p2_1_unknown_retains_owner_and_second_cleanup_succeeds_and_unregisters(self):
+        from docreader.utils.process_group import (
+            cleanup_owned_process_groups,
+            register_owned_process,
+            snapshot_owned_pgids,
+        )
+
+        fake_proc = _RetryableFakeProcess(
+            424250,
+            wait_outcomes=[
+                subprocess.TimeoutExpired(["soffice"], 1.0),
+                subprocess.TimeoutExpired(["soffice"], 1.0),
+                0,
+            ],
+        )
+        register_owned_process(fake_proc, 424250)
+
+        with (
+            patch("docreader.utils.process_group.os.killpg"),
+            patch("docreader.utils.process_group.time.sleep"),
+        ):
+            report1 = cleanup_owned_process_groups(grace_period=0.01, reap_timeout=0.01)
+            self.assertEqual(report1.unknown, (424250,))
+            self.assertEqual(report1.cleaned, ())
+            self.assertIn(424250, snapshot_owned_pgids())
+
+            report2 = cleanup_owned_process_groups(grace_period=0.01, reap_timeout=0.01)
+            self.assertEqual(report2.cleaned, (424250,))
+            self.assertEqual(report2.unknown, ())
+            self.assertEqual(snapshot_owned_pgids(), ())
+
+            report3 = cleanup_owned_process_groups(grace_period=0.01, reap_timeout=0.01)
+            self.assertEqual(report3.cleaned, ())
+            self.assertEqual(report3.unknown, ())
+
+    def test_p2_1_servicer_close_surfaces_report_and_retries_unknown_owner(self):
+        from docreader.main import DocReaderServicer
+        from docreader.utils.process_group import (
+            register_owned_process,
+            snapshot_owned_pgids,
+        )
+
+        fake_proc = _RetryableFakeProcess(
+            424252,
+            wait_outcomes=[
+                subprocess.TimeoutExpired(["soffice"], 1.0),
+                subprocess.TimeoutExpired(["soffice"], 1.0),
+                0,
+            ],
+        )
+        register_owned_process(fake_proc, 424252)
+
+        servicer = object.__new__(DocReaderServicer)
+        servicer._preprocess_runner = Mock()
+        servicer._preprocess_executor = Mock()
+
+        with (
+            patch("docreader.utils.process_group.os.killpg"),
+            patch("docreader.utils.process_group.time.sleep"),
+        ):
+            report1 = servicer.close()
+            self.assertIsNotNone(report1)
+            self.assertEqual(report1.unknown, (424252,))
+            self.assertIn(424252, snapshot_owned_pgids())
+
+            report2 = servicer.close()
+            self.assertIsNotNone(report2)
+            self.assertEqual(report2.cleaned, (424252,))
+            self.assertEqual(snapshot_owned_pgids(), ())
+
+    def test_p2_1_excel_and_doc_consumers_retain_unknown_owner_and_surface_failure(self):
+        from docreader.parser.doc_parser import DocParser, SandboxExecutor
+        from docreader.parser.excel_convert import convert_excel_to_xlsx_bytes
+        from docreader.utils.process_group import (
+            reset_shutdown_state,
+            snapshot_owned_pgids,
+        )
+
+        # Excel path: run_soffice + convert_excel_to_xlsx_bytes must not drop responsibility.
+        excel_proc = _RetryableFakeProcess(
+            424253,
+            communicate_exc=subprocess.TimeoutExpired(["soffice"], 0.1),
+            wait_outcomes=[subprocess.TimeoutExpired(["soffice"], 1.0)],
+        )
+        with (
+            patch("docreader.parser.excel_convert.find_soffice", return_value="/usr/bin/soffice"),
+            patch("docreader.parser.excel_convert.subprocess.Popen", return_value=excel_proc),
+            patch("docreader.utils.process_group.os.killpg"),
+            patch("docreader.utils.process_group.time.sleep"),
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired) as ctx:
+                convert_excel_to_xlsx_bytes(b"not-real-xls", suffix=".xls")
+        self.assertIn(424253, snapshot_owned_pgids())
+        self.assertIsNotNone(getattr(ctx.exception, "cleanup_error", None))
+        reset_shutdown_state()
+
+        # DOC path: SandboxExecutor + DocParser must retain owner and not mask as empty Document.
+        doc_proc = _RetryableFakeProcess(
+            424254,
+            communicate_exc=subprocess.TimeoutExpired(["soffice"], 1.0),
+            wait_outcomes=[subprocess.TimeoutExpired(["soffice"], 1.0)],
+        )
+        with (
+            patch("docreader.parser.doc_parser.subprocess.Popen", return_value=doc_proc),
+            patch("docreader.parser.doc_parser.os.killpg"),
+            patch("docreader.parser.doc_parser.time.sleep"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "timeout after 1") as doc_ctx:
+                SandboxExecutor(default_timeout=1)._execute_with_proxy(["soffice"])
+        self.assertIn(424254, snapshot_owned_pgids())
+        self.assertIsNotNone(getattr(doc_ctx.exception, "cleanup_error", None))
+        reset_shutdown_state()
+
+        doc_parser = DocParser()
+        doc_proc2 = _RetryableFakeProcess(
+            424256,
+            communicate_exc=subprocess.TimeoutExpired(["soffice"], 1.0),
+            wait_outcomes=[subprocess.TimeoutExpired(["soffice"], 1.0)],
+        )
+        with (
+            patch("docreader.parser.doc_parser.subprocess.Popen", return_value=doc_proc2),
+            patch("docreader.parser.doc_parser.os.killpg"),
+            patch("docreader.parser.doc_parser.time.sleep"),
+        ):
+            with self.assertRaises(RuntimeError):
+                doc_parser.parse_into_text(b"fake-doc")
+        self.assertIn(424256, snapshot_owned_pgids())
+
+    def test_p2_2_eperm_on_kill_or_term_is_not_masked_by_leader_wait_zero(self):
+        from docreader.parser.doc_parser import SandboxExecutor
+        from docreader.utils.process_group import (
+            cleanup_owned_process_groups,
+            register_owned_process,
+            reset_shutdown_state,
+            snapshot_owned_pgids,
+        )
+
+        # 1) SIGKILL raises PermissionError while leader.wait() returns 0 -> failed, retained,
+        #    and subsequent cleanup must NOT resignal the already-reaped numeric PGID.
+        fake_kill_perm = _RetryableFakeProcess(424251, wait_outcomes=[0])
+        register_owned_process(fake_kill_perm, 424251)
+        recorded_calls = []
+
+        def killpg_kill_eperm(pgid, sig):
+            recorded_calls.append((pgid, sig))
+            if sig == signal.SIGKILL:
+                raise PermissionError(1, "Operation not permitted")
+
+        with (
+            patch("docreader.utils.process_group.os.killpg", side_effect=killpg_kill_eperm),
+            patch("docreader.utils.process_group.time.sleep"),
+        ):
+            report1 = cleanup_owned_process_groups(grace_period=0.01, reap_timeout=0.01)
+            self.assertEqual(report1.failed, (424251,))
+            self.assertEqual(report1.cleaned, ())
+            self.assertIn(424251, snapshot_owned_pgids())
+
+            calls_before_retry = len(recorded_calls)
+            report2 = cleanup_owned_process_groups(grace_period=0.01, reap_timeout=0.01)
+            self.assertEqual(len(recorded_calls), calls_before_retry)
+            self.assertEqual(report2.cleaned, ())
+            self.assertEqual(report2.already_reaped, ())
+            self.assertIn(424251, report2.unknown)
+
+        reset_shutdown_state()
+
+        # 2) SIGTERM raises PermissionError while leader.wait() returns 0 -> failed, not cleaned.
+        fake_term_perm = _RetryableFakeProcess(424257, wait_outcomes=[0])
+        register_owned_process(fake_term_perm, 424257)
+
+        def killpg_term_eperm(pgid, sig):
+            if sig == signal.SIGTERM:
+                raise PermissionError(1, "Operation not permitted")
+
+        with (
+            patch("docreader.utils.process_group.os.killpg", side_effect=killpg_term_eperm),
+            patch("docreader.utils.process_group.time.sleep"),
+        ):
+            report_term = cleanup_owned_process_groups(grace_period=0.01, reap_timeout=0.01)
+            self.assertEqual(report_term.failed, (424257,))
+            self.assertEqual(report_term.cleaned, ())
+            self.assertIn(424257, snapshot_owned_pgids())
+
+        reset_shutdown_state()
+
+        # 3) ProcessLookupError (ESRCH) on TERM/KILL + leader.wait() == 0 -> idempotent cleaned.
+        fake_esrch = _RetryableFakeProcess(424258, wait_outcomes=[0])
+        register_owned_process(fake_esrch, 424258)
+        with (
+            patch("docreader.utils.process_group.os.killpg", side_effect=ProcessLookupError()),
+            patch("docreader.utils.process_group.time.sleep"),
+        ):
+            report_esrch = cleanup_owned_process_groups(grace_period=0.01, reap_timeout=0.01)
+            self.assertEqual(report_esrch.cleaned, (424258,))
+            self.assertEqual(report_esrch.failed, ())
+            self.assertEqual(snapshot_owned_pgids(), ())
+
+        reset_shutdown_state()
+
+        # 4) DOC SandboxExecutor with PermissionError on killpg + wait == 0 must retain & surface.
+        doc_perm_proc = _RetryableFakeProcess(
+            424255,
+            communicate_exc=subprocess.TimeoutExpired(["soffice"], 1.0),
+            wait_outcomes=[0],
+        )
+        with (
+            patch("docreader.parser.doc_parser.subprocess.Popen", return_value=doc_perm_proc),
+            patch(
+                "docreader.parser.doc_parser.os.killpg",
+                side_effect=PermissionError(1, "Operation not permitted"),
+            ),
+            patch("docreader.parser.doc_parser.time.sleep"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "timeout after 1") as doc_perm_ctx:
+                SandboxExecutor(default_timeout=1)._execute_with_proxy(["soffice"])
+        self.assertIn(424255, snapshot_owned_pgids())
+        self.assertEqual(getattr(doc_perm_ctx.exception, "cleanup_outcome", None), "failed")
+
+    def test_p2_1_ppt_consumer_and_main_exit_status_surface_incomplete_cleanup(self):
+        from docreader import main as docreader_main
+        from docreader.parser.ppt_convert import convert_ppt_to_pptx_bytes
+        from docreader.utils.process_group import (
+            ProcessCleanupError,
+            ProcessCleanupReport,
+            reset_shutdown_state,
+            snapshot_owned_pgids,
+        )
+
+        # PPT path must propagate unconfirmed cleanup rather than returning None.
+        ppt_proc = _RetryableFakeProcess(
+            424259,
+            communicate_exc=subprocess.TimeoutExpired(["soffice"], 0.1),
+            wait_outcomes=[subprocess.TimeoutExpired(["soffice"], 1.0)],
+        )
+        with (
+            patch("docreader.parser.ppt_convert.find_soffice", return_value="/usr/bin/soffice"),
+            patch("docreader.parser.excel_convert.subprocess.Popen", return_value=ppt_proc),
+            patch("docreader.utils.process_group.os.killpg"),
+            patch("docreader.utils.process_group.time.sleep"),
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired) as ppt_ctx:
+                convert_ppt_to_pptx_bytes(b"fake-ppt", suffix=".ppt")
+        self.assertIn(424259, snapshot_owned_pgids())
+        self.assertIsInstance(getattr(ppt_ctx.exception, "cleanup_error", None), ProcessCleanupError)
+        reset_shutdown_state()
+
+        # main() retries once when unknown is non-empty, then exits 1 if still incomplete.
+        mock_server = Mock()
+        mock_servicer = Mock()
+        mock_servicer.close.side_effect = [
+            ProcessCleanupReport(unknown=(424260,)),
+            ProcessCleanupReport(unknown=(), failed=(424260,)),
+        ]
+        with (
+            patch("docreader.main.grpc.server", return_value=mock_server),
+            patch("docreader.main.DocReaderServicer", return_value=mock_servicer),
+            patch("docreader.main.signal.signal"),
+            patch("docreader.main.init_logging_request_id"),
+            patch("docreader.main.docreader_pb2_grpc.add_DocReaderServicer_to_server"),
+            patch("docreader.main.health_pb2_grpc.add_HealthServicer_to_server"),
+        ):
+            with self.assertRaises(SystemExit) as exit_ctx:
+                docreader_main.main()
+        self.assertEqual(exit_ctx.exception.code, 1)
+        self.assertEqual(mock_servicer.close.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

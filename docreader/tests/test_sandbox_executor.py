@@ -10,6 +10,11 @@ from pathlib import Path
 from unittest.mock import ANY, Mock, call, patch
 
 from docreader.parser.doc_parser import SandboxExecutor
+from docreader.utils.process_group import (
+    ProcessCleanupError,
+    reset_shutdown_state,
+    snapshot_owned_pgids,
+)
 
 
 def _mock_process(pid=4321):
@@ -91,6 +96,8 @@ class TestSandboxExecutorProcessGroup(unittest.TestCase):
 
 
 class TestSandboxExecutorMock(unittest.TestCase):
+    def tearDown(self):
+        reset_shutdown_state()
     @unittest.skipUnless(os.name == "posix", "POSIX signals are required")
     def test_posix_timeout_terminates_group_and_reaps_process(self):
         process = _mock_process()
@@ -207,13 +214,17 @@ class TestSandboxExecutorMock(unittest.TestCase):
             ) as killpg,
             patch("docreader.parser.doc_parser.time.sleep") as sleep,
         ):
-            with self.assertRaisesRegex(RuntimeError, "timeout after 1"):
+            with self.assertRaisesRegex(RuntimeError, "timeout after 1") as ctx:
                 SandboxExecutor(default_timeout=1)._execute_with_proxy(["soffice"])
 
         self.assertEqual(killpg.call_count, 2)
         sleep.assert_called_once_with(0.5)
         self.assertEqual(process.wait.call_args_list, [call(timeout=1.0)])
         process.stdout.close.assert_called_once_with()
+        self.assertEqual(getattr(ctx.exception, "cleanup_outcome", None), "failed")
+        self.assertIsInstance(getattr(ctx.exception, "cleanup_error", None), ProcessCleanupError)
+        self.assertIs(ctx.exception.__cause__, ctx.exception.cleanup_error)
+        self.assertIn(4321, snapshot_owned_pgids())
 
     @unittest.skipUnless(os.name == "posix", "POSIX signals are required")
     def test_posix_timeout_returns_when_final_wait_times_out(self):
@@ -232,12 +243,15 @@ class TestSandboxExecutorMock(unittest.TestCase):
             patch("docreader.parser.doc_parser.os.killpg"),
             patch("docreader.parser.doc_parser.time.sleep"),
         ):
-            with self.assertRaisesRegex(RuntimeError, "timeout after 1"):
+            with self.assertRaisesRegex(RuntimeError, "timeout after 1") as ctx:
                 SandboxExecutor(default_timeout=1)._execute_with_proxy(["soffice"])
 
         self.assertEqual(process.kill.call_count, 1)
         process.stdout.close.assert_called_once_with()
         process.stderr.close.assert_called_once_with()
+        self.assertEqual(getattr(ctx.exception, "cleanup_outcome", None), "unknown_unreaped")
+        self.assertIsInstance(getattr(ctx.exception, "cleanup_error", None), ProcessCleanupError)
+        self.assertIn(4321, snapshot_owned_pgids())
 
     def test_non_posix_timeout_kills_direct_child_and_reaps_process(self):
         process = _mock_process()

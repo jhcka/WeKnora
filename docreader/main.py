@@ -31,7 +31,10 @@ from docreader.proto.docreader_pb2 import (
     ParserEngineInfo,
 )
 from docreader.source_wire import source_blocks_to_proto
-from docreader.utils.process_group import cleanup_owned_process_groups
+from docreader.utils.process_group import (
+    ProcessCleanupReport,
+    cleanup_owned_process_groups,
+)
 from docreader.utils.request import init_logging_request_id, request_id_context
 from docreader.utils.request_memory import RequestThreadPoolExecutor, track_request_size
 
@@ -182,10 +185,10 @@ class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
         preprocess_image.experimental_thread_pool = self._preprocess_executor
         self.PreprocessImage = preprocess_image
 
-    def close(self):
+    def close(self) -> ProcessCleanupReport:
         self._preprocess_runner.close()
         self._preprocess_executor.shutdown(wait=True, cancel_futures=True)
-        cleanup_owned_process_groups()
+        return cleanup_owned_process_groups()
 
     def GetInfo(self, request, context):
         """Return metadata embedded in the image that runs this instance."""
@@ -438,7 +441,18 @@ def main():
         logger.info("Received termination signal, shutting down server")
     finally:
         server.stop(0).wait()
-        servicer.close()
+        report = servicer.close()
+        if isinstance(report, ProcessCleanupReport) and report.unknown:
+            report = servicer.close()
+        if isinstance(report, ProcessCleanupReport) and (
+            report.unknown or report.failed
+        ):
+            logger.error(
+                "Docreader exited with incomplete process-group cleanup: unknown=%s failed=%s",
+                report.unknown,
+                report.failed,
+            )
+            sys.exit(1)
 
 
 if __name__ == "__main__":

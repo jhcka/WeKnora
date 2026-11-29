@@ -11,6 +11,7 @@ from pathlib import Path
 from docreader.parser.excel_convert import find_soffice, run_soffice
 from docreader.utils.process_group import (
     ProcessShutdownError,
+    has_cleanup_error,
     is_shutting_down,
     wait_for_retry_or_shutdown,
 )
@@ -67,10 +68,14 @@ def convert_ppt_to_pptx_bytes(content: bytes, suffix: str = ".ppt") -> bytes | N
             ]
             try:
                 result = run_soffice(cmd, timeout=120)
-            except ProcessShutdownError:
+            except ProcessShutdownError as exc:
+                if has_cleanup_error(exc):
+                    raise
                 logger.info("LibreOffice PPT convert aborted due to server shutdown")
                 return None
             except (OSError, subprocess.TimeoutExpired) as exc:
+                if has_cleanup_error(exc):
+                    raise
                 logger.warning("LibreOffice PPT convert failed to start: %s", exc)
                 return None
 

@@ -13,10 +13,12 @@ from typing import Optional
 
 from docreader.utils.process_group import (
     ProcessShutdownError,
+    attach_cleanup_error,
+    cleanup_failed_owned,
     communicate_owned,
+    has_cleanup_error,
     is_shutting_down,
     spawn_owned_process,
-    terminate_and_reap_owned,
     wait_for_retry_or_shutdown,
 )
 
@@ -65,16 +67,21 @@ def run_soffice(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProce
     try:
         stdout, stderr, returncode = communicate_owned(owned, cmd, timeout=timeout)
         return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
-    except KeyboardInterrupt:
-        terminate_and_reap_owned(owned, immediate_kill=True)
+    except KeyboardInterrupt as exc:
+        attach_cleanup_error(exc, cleanup_failed_owned(owned, immediate_kill=True))
         raise
-    except ProcessShutdownError:
-        terminate_and_reap_owned(owned, grace_period=0.5, reap_timeout=1.0)
+    except ProcessShutdownError as exc:
+        attach_cleanup_error(
+            exc, cleanup_failed_owned(owned, grace_period=0.5, reap_timeout=1.0)
+        )
         raise
-    except BaseException:
-        terminate_and_reap_owned(owned, grace_period=0.5, reap_timeout=1.0)
+    except BaseException as exc:
+        cleanup_err = cleanup_failed_owned(owned, grace_period=0.5, reap_timeout=1.0)
         if is_shutting_down():
-            raise ProcessShutdownError("Docreader server is shutting down")
+            shutdown_exc = ProcessShutdownError("Docreader server is shutting down")
+            attach_cleanup_error(shutdown_exc, cleanup_err)
+            raise shutdown_exc from exc
+        attach_cleanup_error(exc, cleanup_err)
         raise
 
 
@@ -106,10 +113,14 @@ def convert_excel_to_xlsx_bytes(content: bytes, suffix: str = ".xlsx") -> bytes 
             ]
             try:
                 result = run_soffice(cmd, timeout=120)
-            except ProcessShutdownError:
+            except ProcessShutdownError as exc:
+                if has_cleanup_error(exc):
+                    raise
                 logger.info("LibreOffice convert aborted due to server shutdown")
                 return None
             except (OSError, subprocess.TimeoutExpired) as exc:
+                if has_cleanup_error(exc):
+                    raise
                 logger.warning("LibreOffice convert failed to start: %s", exc)
                 return None
 

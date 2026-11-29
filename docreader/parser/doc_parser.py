@@ -1,6 +1,5 @@
 import logging
 import os
-import signal
 import subprocess
 import time
 import uuid
@@ -14,11 +13,14 @@ from docreader.models.document import Document
 from docreader.parser.docx2_parser import Docx2Parser
 from docreader.parser.docx_merge import fill_vertical_merged_cells_docx
 from docreader.utils.process_group import (
+    ProcessCleanupError,
     ProcessShutdownError,
+    attach_cleanup_error,
+    cleanup_failed_owned,
     communicate_owned,
+    has_cleanup_error,
     is_shutting_down,
     spawn_owned_process,
-    unregister_owned_process,
 )
 from docreader.utils.tempfile import TempDirContext, TempFileContext
 
@@ -58,6 +60,8 @@ class SandboxExecutor:
             try:
                 return method(cmd)
             except Exception as e:
+                if has_cleanup_error(e):
+                    raise
                 logger.warning(f"Sandbox method {method.__name__} failed: {e}")
                 continue
 
@@ -93,98 +97,46 @@ class SandboxExecutor:
                 owned, cmd, timeout=self.default_timeout
             )
             return stdout, stderr, returncode
-        except subprocess.TimeoutExpired:
-            self._cleanup_failed_execution(owned)
-            raise RuntimeError(
+        except subprocess.TimeoutExpired as exc:
+            cleanup_err = self._cleanup_failed_execution(owned)
+            timeout_err = RuntimeError(
                 f"Command execution timeout after {self.default_timeout} seconds"
             )
-        except KeyboardInterrupt:
-            self._cleanup_failed_execution(owned, immediate_kill=True)
+            attach_cleanup_error(timeout_err, cleanup_err)
+            if cleanup_err is not None:
+                raise timeout_err from cleanup_err
+            raise timeout_err from exc
+        except KeyboardInterrupt as exc:
+            attach_cleanup_error(
+                exc, self._cleanup_failed_execution(owned, immediate_kill=True)
+            )
             raise
-        except ProcessShutdownError:
-            self._cleanup_failed_execution(owned)
+        except ProcessShutdownError as exc:
+            attach_cleanup_error(exc, self._cleanup_failed_execution(owned))
             raise
-        except BaseException:
-            self._cleanup_failed_execution(owned)
+        except BaseException as exc:
+            cleanup_err = self._cleanup_failed_execution(owned)
             if is_shutting_down():
-                raise ProcessShutdownError("Docreader server is shutting down")
+                shutdown_exc = ProcessShutdownError("Docreader server is shutting down")
+                attach_cleanup_error(shutdown_exc, cleanup_err)
+                raise shutdown_exc from exc
+            attach_cleanup_error(exc, cleanup_err)
             raise
 
     def _cleanup_failed_execution(
         self, owned, *, immediate_kill: bool = False
-    ) -> None:
-        process = owned.process
-        process_group_id = owned.pgid
-        with owned.lock:
-            try:
-                self._kill_timed_out_command(
-                    process, process_group_id, immediate_kill=immediate_kill
-                )
-            finally:
-                self._reap_timed_out_process(process)
-                if getattr(process, "returncode", None) is not None:
-                    owned.reaped = True
-            unregister_owned_process(owned)
-
-    def _kill_timed_out_command(
-        self,
-        process: subprocess.Popen,
-        process_group_id: Optional[int],
-        *,
-        immediate_kill: bool = False,
-    ) -> None:
-        if getattr(process, "returncode", None) is not None:
-            return
-        if process_group_id is None:
-            try:
-                process.kill()
-            except OSError:
-                pass
-            return
-
-        if immediate_kill:
-            self._signal_process_group(process_group_id, signal.SIGKILL)
-            return
-
-        self._signal_process_group(process_group_id, signal.SIGTERM)
-        # Keep the direct child un-reaped across the grace window so the kernel
-        # cannot recycle process_group_id before SIGKILL finishes off survivors.
-        time.sleep(0.5)
-        if getattr(process, "returncode", None) is None:
-            self._signal_process_group(process_group_id, signal.SIGKILL)
-
-    @staticmethod
-    def _signal_process_group(process_group_id: int, sig: int) -> None:
-        try:
-            os.killpg(process_group_id, sig)
-        except OSError:
-            pass
-
-    @staticmethod
-    def _reap_timed_out_process(
-        process: subprocess.Popen, timeout: float = 1.0
-    ) -> None:
-        try:
-            process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            try:
-                process.kill()
-            except OSError:
-                pass
-            try:
-                process.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                logger.warning(
-                    "Timed-out command pid=%s did not exit after SIGKILL",
-                    process.pid,
-                )
-        finally:
-            for pipe in (process.stdout, process.stderr):
-                if pipe is not None:
-                    try:
-                        pipe.close()
-                    except OSError:
-                        pass
+    ) -> Optional[ProcessCleanupError]:
+        # Delegate signaling/reaping to the single process_group implementation while
+        # passing doc_parser's os.killpg/time.sleep/os.name for testability.
+        return cleanup_failed_owned(
+            owned,
+            grace_period=0.5,
+            reap_timeout=1.0,
+            immediate_kill=immediate_kill,
+            killpg_fn=os.killpg,
+            sleep_fn=time.sleep,
+            is_posix=(os.name == "posix"),
+        )
 
 
 logger = logging.getLogger(__name__)
@@ -220,6 +172,8 @@ class DocParser(Docx2Parser):
                     if document:
                         return document
                 except Exception as e:
+                    if has_cleanup_error(e):
+                        raise
                     logger.warning(f"Failed to parse DOC with {handle.__name__} {e}")
 
             return Document(content="")
