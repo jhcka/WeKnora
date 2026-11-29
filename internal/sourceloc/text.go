@@ -46,3 +46,19 @@ func TextBlocks(content string) []types.SourceBlock {
 	emit(pos)
 	return blocks
 }
+
+// AlignText maps a plain-text original (Markdown, TXT) back onto itself
+// when the parser rewrote it: the original's paragraphs become units whose
+// locators point at the original file, and Align places them in the parsed
+// markdown. Verbatim output should keep using the cheaper TextBlocks path.
+func AlignText(original, markdown string) ([]types.SourceBlock, error) {
+	runes := []rune(original)
+	units := make([]Unit, 0, 8)
+	for _, b := range TextBlocks(original) {
+		if b.Start < 0 || b.End > len(runes) || b.Start >= b.End {
+			continue
+		}
+		units = append(units, Unit{Text: string(runes[b.Start:b.End]), Locator: b.Locator})
+	}
+	return Align(markdown, units), nil
+}
