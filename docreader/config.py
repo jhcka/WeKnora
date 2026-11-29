@@ -59,6 +59,9 @@ class DocReaderConfig:
     grpc_max_workers: int
     grpc_max_file_size_mb: int
     grpc_port: int
+    # Bind address for the gRPC listener. Defaults to loopback so a local
+    # deployment never exposes document parsing to the LAN by accident.
+    grpc_bind_addr: str
 
     # Parser
     docx_max_pages: int
@@ -109,6 +112,7 @@ def load_config() -> DocReaderConfig:
         * 1024
     )
     grpc_port = _get_int(["DOCREADER_GRPC_PORT", "PORT"], 50051)
+    grpc_bind_addr = _get_str(["DOCREADER_GRPC_ADDR"], "127.0.0.1")
     docx_max_pages = _get_int(["DOCREADER_DOCX_MAX_PAGES"], 0)
     markitdown_max_workers = _get_int(["DOCREADER_MARKITDOWN_MAX_WORKERS"], 1)
     odl_max_workers = _get_int(["DOCREADER_ODL_MAX_WORKERS"], 1)
@@ -162,6 +166,7 @@ def load_config() -> DocReaderConfig:
         grpc_max_workers=grpc_max_workers,
         grpc_max_file_size_mb=grpc_max_file_size_mb,
         grpc_port=grpc_port,
+        grpc_bind_addr=grpc_bind_addr,
         docx_max_pages=docx_max_pages,
         markitdown_max_workers=markitdown_max_workers,
         odl_max_workers=odl_max_workers,
@@ -198,6 +203,7 @@ def dump_config(mask_secrets: bool = True) -> Dict[str, Any]:
         "DOCREADER_GRPC_MAX_WORKERS": cfg.grpc_max_workers,
         "DOCREADER_GRPC_MAX_FILE_SIZE_MB": cfg.grpc_max_file_size_mb // (1024 * 1024),
         "DOCREADER_GRPC_PORT": cfg.grpc_port,
+        "DOCREADER_GRPC_ADDR": cfg.grpc_bind_addr,
         "DOCREADER_DOCX_MAX_PAGES": cfg.docx_max_pages,
         "DOCREADER_MARKITDOWN_MAX_WORKERS": cfg.markitdown_max_workers,
         "DOCREADER_ODL_MAX_WORKERS": cfg.odl_max_workers,

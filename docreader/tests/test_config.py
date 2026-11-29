@@ -108,5 +108,57 @@ class FileSizeConfigTest(unittest.TestCase):
         self.assertIn("INFO:docreader.config:DOCREADER_GRPC_MAX_FILE_SIZE_MB=7", logs.output)
 
 
+class LoopbackBindConfigTest(unittest.TestCase):
+    def test_grpc_bind_addr_defaults_to_loopback(self):
+        with patch.dict(os.environ, {}, clear=True):
+            cfg = config.load_config()
+
+        self.assertEqual(cfg.grpc_bind_addr, "127.0.0.1")
+        self.assertEqual(cfg.grpc_port, 50051)
+
+    def test_grpc_bind_addr_allows_explicit_override(self):
+        env = {
+            "DOCREADER_GRPC_ADDR": "0.0.0.0",
+            "DOCREADER_GRPC_PORT": "50151",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            cfg = config.load_config()
+
+        self.assertEqual(cfg.grpc_bind_addr, "0.0.0.0")
+        self.assertEqual(cfg.grpc_port, 50151)
+
+    def test_grpc_port_precedence_and_legacy_port_fallback(self):
+        with patch.dict(os.environ, {"PORT": "50099"}, clear=True):
+            cfg_legacy = config.load_config()
+        self.assertEqual(cfg_legacy.grpc_port, 50099)
+
+        with patch.dict(
+            os.environ,
+            {"DOCREADER_GRPC_PORT": "50052", "PORT": "50099"},
+            clear=True,
+        ):
+            cfg_pref = config.load_config()
+        self.assertEqual(cfg_pref.grpc_port, 50052)
+
+    def test_client_docreader_addr_does_not_alter_server_bind_or_port(self):
+        with patch.dict(
+            os.environ,
+            {"DOCREADER_ADDR": "10.20.30.40:59999"},
+            clear=True,
+        ):
+            cfg = config.load_config()
+
+        self.assertEqual(cfg.grpc_bind_addr, "127.0.0.1")
+        self.assertEqual(cfg.grpc_port, 50051)
+
+    def test_dump_config_includes_grpc_bind_addr(self):
+        with patch.dict(os.environ, {}, clear=True):
+            cfg = config.load_config()
+        with patch.object(config, "CONFIG", cfg):
+            dumped = config.dump_config()
+
+        self.assertEqual(dumped["DOCREADER_GRPC_ADDR"], "127.0.0.1")
+
+
 if __name__ == "__main__":
     unittest.main()

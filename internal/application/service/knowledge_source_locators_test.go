@@ -78,3 +78,22 @@ func TestBuildSourceIndexFollowsRewritesAndPlacesImages(t *testing.T) {
 
 	assert.Nil(t, buildSourceIndex("x", nil, "x", nil))
 }
+
+func TestAttachStructureBlocksHTMLAndRewrittenMD(t *testing.T) {
+	// html: parser reported no blocks, markdown is non-empty → aligned
+	// against the original source.
+	htmlDoc := []byte("<html><body><h1>标题</h1><p>第一条 正文。</p></body></html>")
+	htmlResult := &types.ReadResult{MarkdownContent: "标题\n\n第一条 正文。"}
+	attachStructureBlocks(context.Background(), "html", htmlDoc, htmlResult)
+	require.NotEmpty(t, htmlResult.SourceBlocks)
+	assert.Equal(t, types.SourceLocatorText, htmlResult.SourceBlocks[0].Locator.Type)
+
+	// md with a rewritten table: not byte-identical to the original, yet
+	// the paragraphs still align.
+	md := "# 标题\n\n| 情形 | 要求 |\n| --- | --- |\n| 甲 | 乙 |\n\n第二条 正文。"
+	rewrittenMD := "# 标题\n\n| 情形 | 要求 |\n|:---|:---|\n| 甲 | 乙 |\n\n第二条 正文。"
+	mdResult := &types.ReadResult{MarkdownContent: rewrittenMD}
+	attachStructureBlocks(context.Background(), "md", []byte(md), mdResult)
+	require.NotEmpty(t, mdResult.SourceBlocks)
+	assert.Equal(t, types.SourceLocatorText, mdResult.SourceBlocks[0].Locator.Type)
+}

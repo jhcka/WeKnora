@@ -1190,3 +1190,78 @@ func (noopTaskInspector) WorkerServerStats(
 ) ([]types.WorkerServerStat, bool, error) {
 	return nil, false, nil
 }
+
+// liteTaskInspector answers queue probes from the Lite in-memory
+// SyncTaskExecutor queue. Queued parse tasks live in the executor's FIFO, so
+// stall probes and queued-task cancellation can act on them; everything else
+// (runtime task listing, deletes, worker stats) degrades to the no-op
+// behaviour because inline executors are not inspectable after dispatch.
+type liteTaskInspector struct {
+	noopTaskInspector
+	executor *SyncTaskExecutor
+}
+
+// NewLiteTaskInspector returns a TaskInspector backed by the Lite in-memory
+// executor. nil-safe: a nil executor degrades to a no-op.
+func NewLiteTaskInspector(executor *SyncTaskExecutor) interfaces.TaskInspector {
+	if executor == nil {
+		return noopTaskInspector{}
+	}
+	return &liteTaskInspector{executor: executor}
+}
+
+func (a *liteTaskInspector) CancelTasksForKnowledge(
+	ctx context.Context, knowledgeID string,
+) (int, int, error) {
+	if a == nil || a.executor == nil || knowledgeID == "" {
+		return 0, 0, nil
+	}
+	deleted := a.executor.CancelQueuedTasksForKnowledge(knowledgeID)
+	logger.Infof(ctx,
+		"[TaskInspector] Lite knowledge=%s cancel summary: deleted_from_queue=%d active_cancel_signaled=0",
+		knowledgeID, deleted,
+	)
+	return deleted, 0, nil
+}
+
+func (a *liteTaskInspector) HasQueuedTasksForKnowledge(
+	ctx context.Context, knowledgeID string,
+) (bool, error) {
+	if a == nil || a.executor == nil || knowledgeID == "" {
+		return false, nil
+	}
+	ids, err := a.executor.QueuedKnowledgeIDs(ctx)
+	if err != nil {
+		return false, err
+	}
+	_, ok := ids[knowledgeID]
+	return ok, nil
+}
+
+func (a *liteTaskInspector) QueuedKnowledgeIDs(ctx context.Context) (map[string]struct{}, error) {
+	if a == nil || a.executor == nil {
+		return map[string]struct{}{}, nil
+	}
+	return a.executor.QueuedKnowledgeIDs(ctx)
+}
+
+// QueueStats surfaces the in-memory parse FIFO as the single "sync" lane so
+// the runtime dashboard shows live depth instead of "unavailable in this
+// deployment" while the rest of the asynq lane set stays hidden.
+func (a *liteTaskInspector) QueueStats(
+	ctx context.Context,
+) ([]types.QueueStat, bool, error) {
+	if a == nil || a.executor == nil {
+		return nil, false, nil
+	}
+	snap := a.executor.QueueSnapshot()
+	return []types.QueueStat{{
+		Name:      "sync",
+		Pool:      "sync",
+		Weight:    1,
+		Size:      len(snap.Active) + len(snap.Queued) + len(snap.Scheduled),
+		Pending:   len(snap.Queued),
+		Active:    len(snap.Active),
+		Scheduled: len(snap.Scheduled),
+	}}, true, nil
+}

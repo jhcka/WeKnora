@@ -11,6 +11,17 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from docreader.utils.process_group import (
+    ProcessShutdownError,
+    attach_cleanup_error,
+    cleanup_failed_owned,
+    communicate_owned,
+    has_cleanup_error,
+    is_shutting_down,
+    spawn_owned_process,
+    wait_for_retry_or_shutdown,
+)
+
 logger = logging.getLogger(__name__)
 
 _XLS_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
@@ -50,6 +61,30 @@ def engine_for_format(ext: str | None) -> str:
     return "openpyxl"
 
 
+def run_soffice(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess[bytes]:
+    """Run LibreOffice in its own process group and clean up boundedly on error/timeout."""
+    owned = spawn_owned_process(cmd, popen_fn=subprocess.Popen)
+    try:
+        stdout, stderr, returncode = communicate_owned(owned, cmd, timeout=timeout)
+        return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
+    except KeyboardInterrupt as exc:
+        attach_cleanup_error(exc, cleanup_failed_owned(owned, immediate_kill=True))
+        raise
+    except ProcessShutdownError as exc:
+        attach_cleanup_error(
+            exc, cleanup_failed_owned(owned, grace_period=0.5, reap_timeout=1.0)
+        )
+        raise
+    except BaseException as exc:
+        cleanup_err = cleanup_failed_owned(owned, grace_period=0.5, reap_timeout=1.0)
+        if is_shutting_down():
+            shutdown_exc = ProcessShutdownError("Docreader server is shutting down")
+            attach_cleanup_error(shutdown_exc, cleanup_err)
+            raise shutdown_exc from exc
+        attach_cleanup_error(exc, cleanup_err)
+        raise
+
+
 def convert_excel_to_xlsx_bytes(content: bytes, suffix: str = ".xlsx") -> bytes | None:
     """Convert arbitrary spreadsheet bytes to XLSX using LibreOffice, if available."""
     soffice = find_soffice()
@@ -58,6 +93,8 @@ def convert_excel_to_xlsx_bytes(content: bytes, suffix: str = ".xlsx") -> bytes 
 
     max_attempts = 3
     for attempt in range(1, max_attempts + 1):
+        if is_shutting_down():
+            return None
         with tempfile.TemporaryDirectory() as temp_dir, tempfile.TemporaryDirectory() as profile_dir:
             src = os.path.join(temp_dir, f"input{suffix}")
             with open(src, "wb") as handle:
@@ -75,8 +112,15 @@ def convert_excel_to_xlsx_bytes(content: bytes, suffix: str = ".xlsx") -> bytes 
                 src,
             ]
             try:
-                result = subprocess.run(cmd, capture_output=True, timeout=120)
+                result = run_soffice(cmd, timeout=120)
+            except ProcessShutdownError as exc:
+                if has_cleanup_error(exc):
+                    raise
+                logger.info("LibreOffice convert aborted due to server shutdown")
+                return None
             except (OSError, subprocess.TimeoutExpired) as exc:
+                if has_cleanup_error(exc):
+                    raise
                 logger.warning("LibreOffice convert failed to start: %s", exc)
                 return None
 
@@ -89,7 +133,8 @@ def convert_excel_to_xlsx_bytes(content: bytes, suffix: str = ".xlsx") -> bytes 
                     stderr,
                 )
                 if attempt < max_attempts:
-                    time.sleep(0.5 * attempt)
+                    if wait_for_retry_or_shutdown(0.5 * attempt):
+                        return None
                     continue
                 return None
 
@@ -105,7 +150,8 @@ def convert_excel_to_xlsx_bytes(content: bytes, suffix: str = ".xlsx") -> bytes 
                     return converted
 
             if attempt < max_attempts:
-                time.sleep(0.5 * attempt)
+                if wait_for_retry_or_shutdown(0.5 * attempt):
+                    return None
     return None
 
 
