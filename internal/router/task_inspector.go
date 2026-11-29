@@ -1256,11 +1256,12 @@ func (a *liteTaskInspector) QueueStats(
 	}
 	snap := a.executor.QueueSnapshot()
 	return []types.QueueStat{{
-		Name:    "sync",
-		Pool:    "sync",
-		Weight:  1,
-		Size:    len(snap.Active) + len(snap.Queued),
-		Pending: len(snap.Queued),
-		Active:  len(snap.Active),
+		Name:      "sync",
+		Pool:      "sync",
+		Weight:    1,
+		Size:      len(snap.Active) + len(snap.Queued) + len(snap.Scheduled),
+		Pending:   len(snap.Queued),
+		Active:    len(snap.Active),
+		Scheduled: len(snap.Scheduled),
 	}}, true, nil
 }

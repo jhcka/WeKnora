@@ -22,7 +22,10 @@ import (
 	"go.uber.org/dig"
 )
 
-// SyncTaskQueueEntry describes one active or queued document-processing task.
+// ErrExecutorShutdown is returned by Enqueue after Shutdown has begun.
+var ErrExecutorShutdown = errors.New("sync task executor is shut down")
+
+// SyncTaskQueueEntry describes one active, queued, or scheduled document-processing task.
 type SyncTaskQueueEntry struct {
 	TaskID      string    `json:"task_id"`
 	TaskType    string    `json:"task_type"`
@@ -37,6 +40,7 @@ type SyncQueueSnapshot struct {
 	Concurrency int                  `json:"concurrency"`
 	Active      []SyncTaskQueueEntry `json:"active"`
 	Queued      []SyncTaskQueueEntry `json:"queued"`
+	Scheduled   []SyncTaskQueueEntry `json:"scheduled,omitempty"`
 }
 
 type queuedParseTask struct {
@@ -48,21 +52,33 @@ type queuedParseTask struct {
 	onFinalFailure func(context.Context, *asynq.Task, error)
 }
 
+type scheduledParseTask struct {
+	token     uint64
+	item      *queuedParseTask
+	fireAt    time.Time
+	timer     *time.Timer
+	cancelled bool
+}
+
 // SyncTaskExecutor executes tasks in-process without Redis.
 // Used in Lite mode as a drop-in replacement for *asynq.Client.
 // Heavy document parse/OCR tasks are serialized through a bounded FIFO queue
 // (default concurrency 1) so 8GB deployments do not run parallel parses.
 type SyncTaskExecutor struct {
-	mu               sync.RWMutex
-	handlers         map[string]func(context.Context, *asynq.Task) error
-	pendingIDs       map[string]struct{}
-	parseConcurrency int
-	parseQueue       []*queuedParseTask
-	activeParse      map[string]SyncTaskQueueEntry
-	parseNotify      chan struct{}
-	workersStarted   bool
-	baseCtx          context.Context
-	baseCancel       context.CancelFunc
+	mu                sync.RWMutex
+	handlers          map[string]func(context.Context, *asynq.Task) error
+	pendingIDs        map[string]struct{}
+	parseConcurrency  int
+	parseQueue        []*queuedParseTask
+	scheduledParse    []*scheduledParseTask
+	nextScheduleToken uint64
+	activeParse       map[string]SyncTaskQueueEntry
+	parseNotify       chan struct{}
+	workersStarted    bool
+	closed            bool
+	wg                sync.WaitGroup
+	baseCtx           context.Context
+	baseCancel        context.CancelFunc
 	// onFinalFailure mirrors the asynq dead-letter callback: it runs once a
 	// task exhausts its retries, so a document whose task gave up is marked
 	// failed instead of spinning until the housekeeping sweep.
@@ -229,7 +245,7 @@ func (o syncTaskOptions) attemptContext(ctx context.Context) (context.Context, c
 	return context.WithDeadline(ctx, deadline)
 }
 
-// QueueSnapshot returns a point-in-time view of active and queued parse tasks.
+// QueueSnapshot returns a point-in-time view of active, queued, and scheduled parse tasks.
 func (e *SyncTaskExecutor) QueueSnapshot() SyncQueueSnapshot {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -245,6 +261,12 @@ func (e *SyncTaskExecutor) QueueSnapshot() SyncQueueSnapshot {
 		entry.Position = i + 1
 		queued = append(queued, entry)
 	}
+	scheduled := make([]SyncTaskQueueEntry, 0, len(e.scheduledParse))
+	for i, sched := range e.scheduledParse {
+		entry := sched.item.entry
+		entry.Position = i + 1
+		scheduled = append(scheduled, entry)
+	}
 	conc := e.parseConcurrency
 	if conc <= 0 {
 		conc = 1
@@ -253,19 +275,20 @@ func (e *SyncTaskExecutor) QueueSnapshot() SyncQueueSnapshot {
 		Concurrency: conc,
 		Active:      active,
 		Queued:      queued,
+		Scheduled:   scheduled,
 	}
 }
 
 // QueuedKnowledgeIDs satisfies the queue inspector probe used by
 // HousekeepingService so Lite mode can report stall_state="queued".
-// Active tasks are included for parity with the asynq inspector, which scans
-// pending/scheduled/retry/active.
+// Scheduled and active tasks are included for parity with the asynq inspector,
+// which scans pending/scheduled/retry/active.
 func (e *SyncTaskExecutor) QueuedKnowledgeIDs(_ context.Context) (map[string]struct{}, error) {
 	return e.queuedIDs(func(entry SyncTaskQueueEntry) string { return entry.KnowledgeID }), nil
 }
 
-// QueuedDocumentIDs returns temporary document IDs currently queued or active in
-// the Lite parse executor without conflating them with knowledge IDs.
+// QueuedDocumentIDs returns temporary document IDs currently queued, scheduled,
+// or active in the Lite parse executor without conflating them with knowledge IDs.
 func (e *SyncTaskExecutor) QueuedDocumentIDs(_ context.Context) (map[string]struct{}, error) {
 	return e.queuedIDs(func(entry SyncTaskQueueEntry) string { return entry.DocumentID }), nil
 }
@@ -274,9 +297,14 @@ func (e *SyncTaskExecutor) queuedIDs(extract func(SyncTaskQueueEntry) string) ma
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	out := make(map[string]struct{}, len(e.parseQueue)+len(e.activeParse))
+	out := make(map[string]struct{}, len(e.parseQueue)+len(e.scheduledParse)+len(e.activeParse))
 	for _, item := range e.parseQueue {
 		if id := extract(item.entry); id != "" {
+			out[id] = struct{}{}
+		}
+	}
+	for _, sched := range e.scheduledParse {
+		if id := extract(sched.item.entry); id != "" {
 			out[id] = struct{}{}
 		}
 	}
@@ -288,7 +316,7 @@ func (e *SyncTaskExecutor) queuedIDs(extract func(SyncTaskQueueEntry) string) ma
 	return out
 }
 
-// CancelQueuedTasksForKnowledge removes queued parse tasks referencing
+// CancelQueuedTasksForKnowledge removes queued and scheduled parse tasks referencing
 // knowledgeID from the in-memory queue and releases their reserved task IDs.
 // Active tasks cannot be cancelled: the checkpoint-based abort flag remains
 // the stop signal for those, mirroring Lite-mode semantics.
@@ -301,8 +329,8 @@ func (e *SyncTaskExecutor) CancelQueuedTasksForKnowledge(knowledgeID string) int
 	})
 }
 
-// CancelQueuedTasksForDocument removes queued temporary-document parse tasks
-// matching documentID and releases their reserved task IDs.
+// CancelQueuedTasksForDocument removes queued and scheduled temporary-document
+// parse tasks matching documentID and releases their reserved task IDs.
 func (e *SyncTaskExecutor) CancelQueuedTasksForDocument(documentID string) int {
 	if documentID == "" {
 		return 0
@@ -329,6 +357,23 @@ func (e *SyncTaskExecutor) cancelQueuedTasks(match func(SyncTaskQueueEntry) bool
 		kept = append(kept, item)
 	}
 	e.parseQueue = kept
+
+	keptSched := e.scheduledParse[:0]
+	for _, sched := range e.scheduledParse {
+		if match(sched.item.entry) {
+			sched.cancelled = true
+			if sched.timer != nil {
+				sched.timer.Stop()
+			}
+			if sched.item.idKey != "" {
+				delete(e.pendingIDs, sched.item.idKey)
+			}
+			deleted++
+			continue
+		}
+		keptSched = append(keptSched, sched)
+	}
+	e.scheduledParse = keptSched
 	return deleted
 }
 
@@ -341,11 +386,15 @@ func (e *SyncTaskExecutor) releasePendingID(idKey string) {
 	e.mu.Unlock()
 }
 
-// Shutdown cancels in-flight and queued Lite tasks on application exit.
-// Queued entries are dropped and their reserved task IDs released so a
-// restart never sees stale pendingIDs conflicts.
-func (e *SyncTaskExecutor) Shutdown(_ context.Context) {
+// Shutdown closes the executor to new work, drops queued/scheduled Lite tasks
+// (releasing reserved task IDs), cancels active task contexts and retry sleeps,
+// and waits for running tasks up to ctx.Done().
+func (e *SyncTaskExecutor) Shutdown(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	e.mu.Lock()
+	e.closed = true
 	cancel := e.baseCancel
 	dropped := e.parseQueue
 	e.parseQueue = nil
@@ -354,14 +403,36 @@ func (e *SyncTaskExecutor) Shutdown(_ context.Context) {
 			delete(e.pendingIDs, item.idKey)
 		}
 	}
+	droppedSched := e.scheduledParse
+	e.scheduledParse = nil
+	for _, sched := range droppedSched {
+		sched.cancelled = true
+		if sched.timer != nil {
+			sched.timer.Stop()
+		}
+		if sched.item.idKey != "" {
+			delete(e.pendingIDs, sched.item.idKey)
+		}
+	}
 	e.mu.Unlock()
+
 	if cancel != nil {
 		cancel()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		e.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }
 
 func (e *SyncTaskExecutor) ensureParseWorkersLocked() {
-	if e.workersStarted {
+	if e.workersStarted || e.closed {
 		return
 	}
 	e.workersStarted = true
@@ -379,14 +450,18 @@ func (e *SyncTaskExecutor) ensureParseWorkersLocked() {
 		workers = 1
 	}
 	for i := 0; i < workers; i++ {
-		go e.runParseWorker()
+		e.wg.Add(1)
+		go func() {
+			defer e.wg.Done()
+			e.runParseWorker()
+		}()
 	}
 }
 
 func (e *SyncTaskExecutor) popNextParseTask() (*queuedParseTask, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if len(e.parseQueue) == 0 {
+	if e.closed || len(e.parseQueue) == 0 {
 		return nil, false
 	}
 	next := e.parseQueue[0]
@@ -441,7 +516,19 @@ func (e *SyncTaskExecutor) Enqueue(task *asynq.Task, opts ...asynq.Option) (*asy
 		// Task IDs stay reserved through delays and retries, matching Redis
 		// queue acceptance. Queue scoping allows the same ID in another pool.
 		idKey = options.queue + "\x00" + taskID
-		e.mu.Lock()
+	}
+	info := &asynq.TaskInfo{
+		ID:    taskID,
+		Queue: "sync",
+		Type:  task.Type(),
+	}
+
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil, ErrExecutorShutdown
+	}
+	if idKey != "" {
 		if _, exists := e.pendingIDs[idKey]; exists {
 			e.mu.Unlock()
 			return nil, asynq.ErrTaskIDConflict
@@ -450,12 +537,6 @@ func (e *SyncTaskExecutor) Enqueue(task *asynq.Task, opts ...asynq.Option) (*asy
 			e.pendingIDs = make(map[string]struct{})
 		}
 		e.pendingIDs[idKey] = struct{}{}
-		e.mu.Unlock()
-	}
-	info := &asynq.TaskInfo{
-		ID:    taskID,
-		Queue: "sync",
-		Type:  task.Type(),
 	}
 
 	if isSerializedParseTask(task.Type()) {
@@ -473,53 +554,74 @@ func (e *SyncTaskExecutor) Enqueue(task *asynq.Task, opts ...asynq.Option) (*asy
 			handler:        handler,
 			onFinalFailure: onFinalFailure,
 		}
-		// A scheduled parse task waits outside the worker: sleeping inside
-		// runTaskItem would occupy the single parse slot for the whole delay.
+		// A scheduled parse task waits outside the worker in scheduledParse:
+		// sleeping inside runTaskItem would occupy the single parse slot.
 		if options.delay > 0 {
 			item.options.delay = 0
-			go e.enqueueParseItemAfterDelay(item, options.delay)
+			e.scheduleParseItemLocked(item, options.delay)
+			e.mu.Unlock()
 			return info, nil
 		}
-		e.enqueueParseItem(item)
+		e.ensureParseWorkersLocked()
+		e.parseQueue = append(e.parseQueue, item)
+		notify := e.parseNotify
+		e.mu.Unlock()
+		select {
+		case notify <- struct{}{}:
+		default:
+		}
 		return info, nil
 	}
 
-	go e.runTaskItem(task, options, taskID, idKey, handler, onFinalFailure)
+	e.wg.Add(1)
+	e.mu.Unlock()
+	go func() {
+		defer e.wg.Done()
+		e.runTaskItem(task, options, taskID, idKey, handler, onFinalFailure)
+	}()
 	return info, nil
 }
 
-func (e *SyncTaskExecutor) enqueueParseItem(item *queuedParseTask) {
+func (e *SyncTaskExecutor) scheduleParseItemLocked(item *queuedParseTask, delay time.Duration) {
+	e.nextScheduleToken++
+	sched := &scheduledParseTask{
+		token:  e.nextScheduleToken,
+		item:   item,
+		fireAt: time.Now().Add(delay),
+	}
+	e.scheduledParse = append(e.scheduledParse, sched)
+	sched.timer = time.AfterFunc(delay, func() {
+		e.promoteScheduledTask(sched)
+	})
+}
+
+func (e *SyncTaskExecutor) promoteScheduledTask(sched *scheduledParseTask) {
 	e.mu.Lock()
+	if sched.cancelled || e.closed {
+		e.mu.Unlock()
+		return
+	}
+	found := false
+	kept := e.scheduledParse[:0]
+	for _, cur := range e.scheduledParse {
+		if cur.token == sched.token {
+			found = true
+			continue
+		}
+		kept = append(kept, cur)
+	}
+	e.scheduledParse = kept
+	if !found {
+		e.mu.Unlock()
+		return
+	}
 	e.ensureParseWorkersLocked()
-	e.parseQueue = append(e.parseQueue, item)
+	e.parseQueue = append(e.parseQueue, sched.item)
 	notify := e.parseNotify
 	e.mu.Unlock()
 	select {
 	case notify <- struct{}{}:
 	default:
-	}
-}
-
-func (e *SyncTaskExecutor) enqueueParseItemAfterDelay(item *queuedParseTask, delay time.Duration) {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	var done <-chan struct{}
-	if e.baseCtx != nil {
-		done = e.baseCtx.Done()
-	}
-	select {
-	case <-timer.C:
-		if done != nil {
-			select {
-			case <-done:
-				e.releasePendingID(item.idKey)
-				return
-			default:
-			}
-		}
-		e.enqueueParseItem(item)
-	case <-done:
-		e.releasePendingID(item.idKey)
 	}
 }
 
@@ -554,6 +656,20 @@ func (e *SyncTaskExecutor) runTaskItem(
 	}
 }
 
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (e *SyncTaskExecutor) runTaskAttempts(
 	task *asynq.Task,
 	options syncTaskOptions,
@@ -561,9 +677,6 @@ func (e *SyncTaskExecutor) runTaskAttempts(
 	handler func(context.Context, *asynq.Task) error,
 ) error {
 	maxRetry := options.maxRetry
-	if options.delay > 0 {
-		time.Sleep(options.delay)
-	}
 
 	// Tag as a background worker execution so the per-model concurrency
 	// governor throttles Lite-mode ingestion/enrichment LLM calls, mirroring
@@ -572,6 +685,9 @@ func (e *SyncTaskExecutor) runTaskAttempts(
 	if base == nil {
 		base = context.Background()
 	}
+	if err := sleepWithContext(base, options.delay); err != nil {
+		return err
+	}
 	ctx := types.WithBackgroundTask(base)
 	start := time.Now()
 	logger.Infof(ctx, "[SyncTask] Executing task type=%s id=%s", task.Type(), taskID)
@@ -579,6 +695,12 @@ func (e *SyncTaskExecutor) runTaskAttempts(
 	var lastErr error
 	var attemptCtx context.Context
 	for attempt := 0; attempt <= maxRetry; attempt++ {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return lastErr
+			}
+			return ctx.Err()
+		}
 		if attempt > 0 {
 			backoff := time.Duration(attempt) * 5 * time.Second
 			if backoff > 30*time.Second {
@@ -586,7 +708,12 @@ func (e *SyncTaskExecutor) runTaskAttempts(
 			}
 			logger.Infof(ctx, "[SyncTask] Retrying task type=%s id=%s attempt=%d/%d backoff=%s",
 				task.Type(), taskID, attempt, maxRetry, backoff)
-			time.Sleep(backoff)
+			if err := sleepWithContext(ctx, backoff); err != nil {
+				if lastErr != nil {
+					return lastErr
+				}
+				return err
+			}
 		}
 
 		var cancel context.CancelFunc
@@ -598,7 +725,7 @@ func (e *SyncTaskExecutor) runTaskAttempts(
 				task.Type(), taskID, time.Since(start))
 			return nil
 		}
-		if errors.Is(lastErr, asynq.SkipRetry) {
+		if errors.Is(lastErr, asynq.SkipRetry) || ctx.Err() != nil {
 			break
 		}
 	}

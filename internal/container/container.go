@@ -549,6 +549,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		// Even without Redis, background ingestion/enrichment can burst the
 		// worker pool against one provider, so install an in-process governor.
 		must(container.Invoke(registerLiteModelConcurrencyLimiter))
+		must(container.Invoke(registerLiteTaskExecutorCleanup))
 	}
 	must(container.Provide(service.NewTemporaryDocumentService))
 	must(container.Invoke(startTemporaryDocumentCleanup))
@@ -846,8 +847,28 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		cleaner.Promote("LocalShellJobs")
 	}))
 
+	if !redisAvailable {
+		must(container.Invoke(func(cleaner interfaces.ResourceCleaner) {
+			cleaner.Promote(liteTaskExecutorCleanupName)
+		}))
+	}
+
 	logger.Infof(ctx, "[Container] Container initialization completed successfully")
 	return container
+}
+
+const liteTaskExecutorCleanupName = "LiteTaskExecutor"
+
+func registerLiteTaskExecutorCleanup(syncExec *router.SyncTaskExecutor, cleaner interfaces.ResourceCleaner) {
+	if syncExec == nil || cleaner == nil {
+		return
+	}
+	cleaner.RegisterWithName(liteTaskExecutorCleanupName, func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), cleanupStepTimeout)
+		defer cancel()
+		syncExec.Shutdown(ctx)
+		return nil
+	})
 }
 
 // registerChatLocalImageResolver wires the chat package's LocalImageResolver

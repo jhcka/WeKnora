@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -533,5 +534,287 @@ func TestSyncTaskExecutorTemporaryDocumentIdentityDoesNotSpoofKnowledgeID(t *tes
 	case <-ranDoc2:
 		t.Fatal("cancelled temporary document task should not have executed")
 	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestSyncTaskExecutorRejectsEnqueueAfterShutdown(t *testing.T) {
+	executor := NewSyncTaskExecutor()
+	var ran int32
+	executor.RegisterHandler(types.TypeDocumentProcess, func(ctx context.Context, task *asynq.Task) error {
+		atomic.AddInt32(&ran, 1)
+		return nil
+	})
+	executor.RegisterHandler(types.TypeTemporaryDocumentProcess, func(ctx context.Context, task *asynq.Task) error {
+		atomic.AddInt32(&ran, 1)
+		return nil
+	})
+	executor.RegisterHandler(types.TypeKnowledgeListReparse, func(ctx context.Context, task *asynq.Task) error {
+		atomic.AddInt32(&ran, 1)
+		return nil
+	})
+
+	executor.Shutdown(context.Background())
+
+	for _, tc := range []struct {
+		name string
+		task *asynq.Task
+		opts []asynq.Option
+	}{
+		{
+			name: "document_process",
+			task: asynq.NewTask(types.TypeDocumentProcess, []byte(`{"knowledge_id":"k-lost"}`), asynq.MaxRetry(0)),
+			opts: []asynq.Option{asynq.TaskID("lost-doc")},
+		},
+		{
+			name: "delayed_document_process",
+			task: asynq.NewTask(types.TypeDocumentProcess, []byte(`{"knowledge_id":"k-lost-delay"}`), asynq.MaxRetry(0)),
+			opts: []asynq.Option{asynq.ProcessIn(50 * time.Millisecond), asynq.TaskID("lost-delay")},
+		},
+		{
+			name: "temporary_document_process",
+			task: asynq.NewTask(types.TypeTemporaryDocumentProcess, []byte(`{"tenant_id":1,"document_id":"d-lost"}`), asynq.MaxRetry(0)),
+		},
+		{
+			name: "lightweight_fanout",
+			task: asynq.NewTask(types.TypeKnowledgeListReparse, []byte(`{"knowledge_ids":["k-1"]}`)),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := executor.Enqueue(tc.task, tc.opts...); !errors.Is(err, ErrExecutorShutdown) {
+				t.Fatalf("Enqueue after Shutdown err = %v, want ErrExecutorShutdown", err)
+			}
+		})
+	}
+
+	snap := executor.QueueSnapshot()
+	if len(snap.Queued) != 0 || len(snap.Active) != 0 || len(snap.Scheduled) != 0 {
+		t.Fatalf("QueueSnapshot after Shutdown not empty: %+v", snap)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if got := atomic.LoadInt32(&ran); got != 0 {
+		t.Fatalf("handlers ran %d times after Shutdown, want 0", got)
+	}
+}
+
+func TestSyncTaskExecutorConcurrentEnqueueAndShutdown(t *testing.T) {
+	for iter := 0; iter < 20; iter++ {
+		executor := NewSyncTaskExecutor()
+		var accepted int32
+		var executed int32
+		executor.RegisterHandler(types.TypeDocumentProcess, func(ctx context.Context, task *asynq.Task) error {
+			atomic.AddInt32(&executed, 1)
+			return nil
+		})
+		executor.RegisterHandler(types.TypeKnowledgeListReparse, func(ctx context.Context, task *asynq.Task) error {
+			atomic.AddInt32(&executed, 1)
+			return nil
+		})
+
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for j := 0; j < 10; j++ {
+					var task *asynq.Task
+					if j%2 == 0 {
+						task = asynq.NewTask(types.TypeDocumentProcess, []byte(`{"knowledge_id":"k-race"}`), asynq.MaxRetry(0))
+					} else {
+						task = asynq.NewTask(types.TypeKnowledgeListReparse, []byte(`{"knowledge_ids":["k-race"]}`))
+					}
+					if _, err := executor.Enqueue(task); err == nil {
+						atomic.AddInt32(&accepted, 1)
+					} else if !errors.Is(err, ErrExecutorShutdown) {
+						t.Errorf("unexpected Enqueue error: %v", err)
+					}
+				}
+			}(g)
+		}
+		time.Sleep(time.Millisecond)
+		executor.Shutdown(context.Background())
+		wg.Wait()
+
+		// After Shutdown returns, no accepted task may remain stranded in queue.
+		snap := executor.QueueSnapshot()
+		if len(snap.Queued) != 0 || len(snap.Scheduled) != 0 || len(snap.Active) != 0 {
+			t.Fatalf("iter %d: non-empty QueueSnapshot after Shutdown: %+v", iter, snap)
+		}
+		// Any further enqueue must fail.
+		if _, err := executor.Enqueue(asynq.NewTask(types.TypeDocumentProcess, []byte(`{}`))); !errors.Is(err, ErrExecutorShutdown) {
+			t.Fatalf("iter %d: post-Shutdown Enqueue err = %v", iter, err)
+		}
+		_ = accepted
+		_ = executed
+	}
+}
+
+func TestSyncTaskExecutorShutdownCancelsRetryBackoff(t *testing.T) {
+	executor := NewSyncTaskExecutor()
+	var attempts int32
+	firstAttemptFailed := make(chan struct{})
+	executor.RegisterHandler(types.TypeDocumentProcess, func(ctx context.Context, task *asynq.Task) error {
+		if atomic.AddInt32(&attempts, 1) == 1 {
+			close(firstAttemptFailed)
+			return errors.New("transient failure")
+		}
+		return nil
+	})
+
+	task := asynq.NewTask(types.TypeDocumentProcess, []byte(`{"knowledge_id":"k-retry"}`), asynq.MaxRetry(3))
+	if _, err := executor.Enqueue(task); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	<-firstAttemptFailed
+	time.Sleep(20 * time.Millisecond)
+
+	start := time.Now()
+	executor.Shutdown(context.Background())
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Shutdown waited %v on retry backoff sleep", elapsed)
+	}
+	if got := atomic.LoadInt32(&attempts); got != 1 {
+		t.Fatalf("attempts = %d, want 1 (retry must not run after Shutdown)", got)
+	}
+}
+
+func TestSyncTaskExecutorShutdownRespectsContextTimeout(t *testing.T) {
+	executor := NewSyncTaskExecutor()
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	defer close(unblock)
+
+	executor.RegisterHandler(types.TypeDocumentProcess, func(ctx context.Context, task *asynq.Task) error {
+		close(started)
+		<-unblock
+		return nil
+	})
+
+	if _, err := executor.Enqueue(asynq.NewTask(types.TypeDocumentProcess, []byte(`{"knowledge_id":"k-stuck"}`), asynq.MaxRetry(0))); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	<-started
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	executor.Shutdown(ctx)
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("Shutdown exceeded context bound: %v", elapsed)
+	}
+}
+
+func TestSyncTaskExecutorDelayedParseIsVisibleAndCancellable(t *testing.T) {
+	executor := NewSyncTaskExecutor()
+	defer executor.Shutdown(context.Background())
+	inspector := NewLiteTaskInspector(executor)
+
+	var delayedRan int32
+	immediateDone := make(chan struct{})
+	executor.RegisterHandler(types.TypeDocumentProcess, func(ctx context.Context, task *asynq.Task) error {
+		kid := extractKnowledgeID(task.Payload())
+		if kid == "k-delayed" {
+			atomic.AddInt32(&delayedRan, 1)
+			return nil
+		}
+		if kid == "k-immediate" {
+			close(immediateDone)
+		}
+		return nil
+	})
+
+	delayed := asynq.NewTask(types.TypeDocumentProcess, []byte(`{"knowledge_id":"k-delayed"}`), asynq.MaxRetry(0))
+	if _, err := executor.Enqueue(delayed, asynq.ProcessIn(150*time.Millisecond), asynq.TaskID("delayed-dup")); err != nil {
+		t.Fatalf("enqueue delayed: %v", err)
+	}
+
+	// Duplicate TaskID must still conflict while scheduled.
+	if _, err := executor.Enqueue(delayed, asynq.TaskID("delayed-dup")); !errors.Is(err, asynq.ErrTaskIDConflict) {
+		t.Fatalf("duplicate delayed taskID err = %v, want ErrTaskIDConflict", err)
+	}
+
+	// Immediate task must not wait behind scheduled delay.
+	immediate := asynq.NewTask(types.TypeDocumentProcess, []byte(`{"knowledge_id":"k-immediate"}`), asynq.MaxRetry(0))
+	if _, err := executor.Enqueue(immediate); err != nil {
+		t.Fatalf("enqueue immediate: %v", err)
+	}
+	select {
+	case <-immediateDone:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("immediate task blocked by scheduled delay")
+	}
+
+	ids, err := inspector.QueuedKnowledgeIDs(context.Background())
+	if err != nil {
+		t.Fatalf("QueuedKnowledgeIDs: %v", err)
+	}
+	if _, ok := ids["k-delayed"]; !ok {
+		t.Fatalf("delayed task missing from QueuedKnowledgeIDs: %+v", ids)
+	}
+	has, err := inspector.HasQueuedTasksForKnowledge(context.Background(), "k-delayed")
+	if err != nil || !has {
+		t.Fatalf("HasQueuedTasksForKnowledge(k-delayed) = (%v, %v), want true", has, err)
+	}
+
+	snap := executor.QueueSnapshot()
+	if len(snap.Scheduled) != 1 || snap.Scheduled[0].KnowledgeID != "k-delayed" {
+		t.Fatalf("QueueSnapshot.Scheduled = %+v, want [k-delayed]", snap.Scheduled)
+	}
+	stats, supported, err := inspector.QueueStats(context.Background())
+	if err != nil || !supported || len(stats) != 1 || stats[0].Scheduled != 1 || stats[0].Size < 1 {
+		t.Fatalf("QueueStats = (%+v, %v, %v), want Scheduled=1", stats, supported, err)
+	}
+
+	deleted, cancelled, err := inspector.CancelTasksForKnowledge(context.Background(), "k-delayed")
+	if err != nil || deleted != 1 || cancelled != 0 {
+		t.Fatalf("CancelTasksForKnowledge(k-delayed) = (%d, %d, %v), want (1, 0, nil)", deleted, cancelled, err)
+	}
+	has, err = inspector.HasQueuedTasksForKnowledge(context.Background(), "k-delayed")
+	if err != nil || has {
+		t.Fatalf("HasQueuedTasksForKnowledge after cancel = (%v, %v), want false", has, err)
+	}
+
+	// Reserved TaskID must be released on cancel, allowing reuse.
+	if _, err := executor.Enqueue(
+		asynq.NewTask(types.TypeDocumentProcess, []byte(`{"knowledge_id":"k-reused"}`), asynq.MaxRetry(0)),
+		asynq.TaskID("delayed-dup"),
+	); err != nil {
+		t.Fatalf("reuse cancelled TaskID: %v", err)
+	}
+
+	time.Sleep(200 * time.Millisecond)
+	if got := atomic.LoadInt32(&delayedRan); got != 0 {
+		t.Fatalf("cancelled delayed task executed %d times, want 0", got)
+	}
+}
+
+func TestSyncTaskExecutorDelayedTemporaryDocumentVisibleAndCancellable(t *testing.T) {
+	executor := NewSyncTaskExecutor()
+	defer executor.Shutdown(context.Background())
+
+	var ran int32
+	executor.RegisterHandler(types.TypeTemporaryDocumentProcess, func(ctx context.Context, task *asynq.Task) error {
+		atomic.AddInt32(&ran, 1)
+		return nil
+	})
+
+	delayed := asynq.NewTask(types.TypeTemporaryDocumentProcess, []byte(`{"tenant_id":1,"document_id":"temp-delayed"}`), asynq.MaxRetry(0))
+	if _, err := executor.Enqueue(delayed, asynq.ProcessAt(time.Now().Add(150*time.Millisecond))); err != nil {
+		t.Fatalf("enqueue delayed temporary doc: %v", err)
+	}
+
+	dIDs, err := executor.QueuedDocumentIDs(context.Background())
+	if err != nil {
+		t.Fatalf("QueuedDocumentIDs: %v", err)
+	}
+	if _, ok := dIDs["temp-delayed"]; !ok {
+		t.Fatalf("delayed temp doc missing from QueuedDocumentIDs: %+v", dIDs)
+	}
+	if got := executor.CancelQueuedTasksForDocument("temp-delayed"); got != 1 {
+		t.Fatalf("CancelQueuedTasksForDocument = %d, want 1", got)
+	}
+
+	time.Sleep(200 * time.Millisecond)
+	if got := atomic.LoadInt32(&ran); got != 0 {
+		t.Fatalf("cancelled delayed temporary doc ran %d times, want 0", got)
 	}
 }
