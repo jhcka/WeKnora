@@ -30,6 +30,9 @@ def _anonymous_bytes():
 
 def _serve(control):
     os.environ["DOCREADER_PDF_RENDER_PARALLELISM"] = "1"
+    # This test measures transport buffers, not recognition: loading the model
+    # in the child would dominate the baseline it compares against.
+    os.environ["DOCREADER_PDF_OCR"] = "0"
     # The 64 MiB fixture must fit both the raw-file and transport budgets.
     os.environ["DOCREADER_GRPC_MAX_FILE_SIZE_MB"] = "80"
     os.environ["GRPC_AUTH_TOKEN"] = ""

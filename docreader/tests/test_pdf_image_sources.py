@@ -4,6 +4,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
@@ -41,6 +42,19 @@ def mixed_image_pdf(include_scan=True):
 
 
 class PDFImageSourceTest(unittest.TestCase):
+    """Per-image identity across the RPC boundary, with local OCR off.
+
+    These assertions describe the pre-existing contract: a scanned page arrives
+    as a page image with its source tag. Local OCR deliberately changes that for
+    pages it can read, so the old contract is now the "OCR off" contract.
+    """
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch.dict(os.environ, {"DOCREADER_PDF_OCR": "0"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def read_both(self, content, force_scanned=False):
         service = DocReaderServicer(preprocess_runner=_NoopPreprocessRunner())
         executor = ThreadPoolExecutor(max_workers=2)

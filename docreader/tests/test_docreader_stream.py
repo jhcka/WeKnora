@@ -37,6 +37,19 @@ class _NoopPreprocessRunner:
 
 
 class ReadStreamPDFTest(unittest.TestCase):
+    """Pins the page-image contract, which local OCR now replaces by default.
+
+    Set OCR off so the test keeps asserting what it was written for: metadata
+    first, then lazily rendered page images. The OCR path is covered by
+    test_pdf_ocr_pipeline.
+    """
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch.dict(os.environ, {"DOCREADER_PDF_OCR": "0"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_metadata_precedes_lazy_scanned_page_rendering(self):
         config = ReadConfig()
         config.parser_engine_overrides["pdf_force_scanned"] = "true"

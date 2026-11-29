@@ -199,7 +199,23 @@ class RenderedPageEncodingTest(unittest.TestCase):
         )
 
 
-class PDFStreamTest(unittest.TestCase):
+class OCRDisabledMixin:
+    """Run the document-level tests with local OCR switched off.
+
+    These tests pin the pre-existing contract: scanned pages come back as page
+    images for the Go application to read. Local OCR changes that contract
+    deliberately, so the old behaviour is now the "OCR off" behaviour and is
+    exercised here; the "OCR on" behaviour lives in test_pdf_ocr_pipeline.
+    """
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch.dict(os.environ, {"DOCREADER_PDF_OCR": "0"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class PDFStreamTest(OCRDisabledMixin, unittest.TestCase):
     def test_router_streams_scanned_pages_without_materializing_images(self):
         content = _make_image_only_pdf(2)
         real_render = pdf_parser._render_page_to_jpeg
@@ -1020,7 +1036,7 @@ class MixedGlyphHeightLayoutTest(unittest.TestCase):
         self.assertEqual(layout.strip(), "Tom B. Brown")
 
 
-class PDFRouterIntegrationTest(unittest.TestCase):
+class PDFRouterIntegrationTest(OCRDisabledMixin, unittest.TestCase):
     def test_well_formed_plain_text_does_not_restore_outside_cropbox_text(self):
         import pypdfium2 as pdfium
 
@@ -1083,7 +1099,7 @@ class PDFRouterIntegrationTest(unittest.TestCase):
             )
 
 
-class ForceScannedTest(unittest.TestCase):
+class ForceScannedTest(OCRDisabledMixin, unittest.TestCase):
     """Tests for the force-scanned PDF parsing mode."""
 
     def test_default_text_pdf_is_not_force_scanned(self):

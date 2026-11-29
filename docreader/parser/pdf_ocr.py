@@ -117,6 +117,27 @@ class LocalOCREngine:
             "threads": _env_threads(source.get(ENV_THREADS)),
         }
 
+    def enabled(self) -> bool:
+        """Whether recognition may run at all in this process."""
+        return self._enabled
+
+    def availability(self) -> Optional[str]:
+        """None when recognition can run, else the reason it cannot.
+
+        A deployment without the engine installed must degrade to page images
+        rather than fail every scanned document, so this is checked before the
+        first page rather than discovered on it.
+        """
+        if not self._enabled:
+            return "disabled"
+        if self._factory is not None:
+            return None
+        try:
+            import rapidocr  # noqa: F401
+        except Exception as exc:
+            return "engine import failed: %s" % exc
+        return None
+
     def engine(self) -> Any:
         """The recogniser for the calling thread, created on first use."""
         instance = getattr(self._local, "engine", None)
