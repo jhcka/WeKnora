@@ -1,0 +1,47 @@
+package sourceloc
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/Tencent/WeKnora/internal/types"
+)
+
+func TestAlignHTMLBlocksAndEntities(t *testing.T) {
+	htmlDoc := []byte(`<html><head><title>T</title></head><body>
+<h1>标题</h1><p>第一条 正文。</p>
+<ul><li>项目甲</li><li>项目乙</li></ul>
+<table><tr><td>甲 &amp; 乙</td></tr></table>
+<script>var x = "第一条 正文。";</script></body></html>`)
+	markdown := "标题\n\n第一条 正文。\n\n* 项目甲\n* 项目乙\n\n| 甲 & 乙 |"
+	blocks, err := AlignHTML(htmlDoc, markdown)
+	if err != nil {
+		t.Fatalf("AlignHTML: %v", err)
+	}
+	if len(blocks) < 3 {
+		t.Fatalf("want >= 3 aligned blocks, got %d", len(blocks))
+	}
+	body := []rune(string(htmlDoc))
+	firstCount := 0
+	for _, b := range blocks {
+		if b.Locator.Type != types.SourceLocatorText {
+			t.Fatalf("block locator type %q, want text", b.Locator.Type)
+		}
+		if b.Locator.Start < 0 || b.Locator.End > len(body) || b.Locator.Start >= b.Locator.End {
+			t.Fatalf("locator offsets %d:%d out of range", b.Locator.Start, b.Locator.End)
+		}
+		raw := string(body[b.Locator.Start:b.Locator.End])
+		if strings.Contains(raw, "<") {
+			t.Errorf("block raw slice %q contains a tag", raw)
+		}
+		if strings.Contains(raw, "var x") {
+			t.Errorf("block raw slice %q came from the script element", raw)
+		}
+		if strings.Contains(raw, "第一条") {
+			firstCount++
+		}
+	}
+	if firstCount != 1 {
+		t.Errorf("want exactly one block from the paragraph text, got %d", firstCount)
+	}
+}
