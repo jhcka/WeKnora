@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from docreader.parser.excel_convert import find_soffice
+from docreader.parser.excel_convert import find_soffice, run_soffice
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +59,7 @@ def convert_ppt_to_pptx_bytes(content: bytes, suffix: str = ".ppt") -> bytes | N
                 src,
             ]
             try:
-                result = subprocess.run(cmd, capture_output=True, timeout=120)
+                result = run_soffice(cmd, timeout=120)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 logger.warning("LibreOffice PPT convert failed to start: %s", exc)
                 return None

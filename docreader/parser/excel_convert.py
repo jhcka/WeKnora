@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import signal
 import subprocess
 import tempfile
 import time
@@ -50,6 +51,26 @@ def engine_for_format(ext: str | None) -> str:
     return "openpyxl"
 
 
+def run_soffice(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess[bytes]:
+    """Run LibreOffice in its own process group and kill the whole group on timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.communicate()
+        raise
+
+
 def convert_excel_to_xlsx_bytes(content: bytes, suffix: str = ".xlsx") -> bytes | None:
     """Convert arbitrary spreadsheet bytes to XLSX using LibreOffice, if available."""
     soffice = find_soffice()
@@ -75,7 +96,7 @@ def convert_excel_to_xlsx_bytes(content: bytes, suffix: str = ".xlsx") -> bytes 
                 src,
             ]
             try:
-                result = subprocess.run(cmd, capture_output=True, timeout=120)
+                result = run_soffice(cmd, timeout=120)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 logger.warning("LibreOffice convert failed to start: %s", exc)
                 return None
