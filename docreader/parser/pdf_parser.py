@@ -1429,7 +1429,8 @@ def _should_prefer_plain(
     return False
 
 
-def _extract_layout_text(page, raw, *, return_metadata: bool = False):
+def _extract_layout_text(page, raw, *, return_metadata: bool = False,
+                         fallback_plain: bool = True):
     """Layout-aware extraction: reading order + headings + hidden-text filter.
 
     Falls back to plain extraction on any failure so a single odd page never
@@ -1453,8 +1454,8 @@ def _extract_layout_text(page, raw, *, return_metadata: bool = False):
             table_hint = _looks_like_numeric_table_columns(chars, scale, width)
             result = _chars_to_layout_markdown(chars, scale, width)
     except Exception:
-        logger.debug("layout extraction failed; using plain text", exc_info=True)
-        result = _extract_page_text(page)
+        logger.debug("layout extraction failed", exc_info=True)
+        result = _extract_page_text(page) if fallback_plain else ""
     finally:
         _close_pdfium_resource(textpage)
     if return_metadata:
@@ -2139,36 +2140,49 @@ class PDFScanUnreadable(RuntimeError):
     """
 
 
-def _ocr_render_scale(scale: float) -> float:
-    """Recognition needs no more resolution than the render already uses."""
-    return scale
-
-
 def _ocr_scanned_pages(
-    pdf, indices, base_name: str, scale: float, quality: int, max_edge: int, engine
+    pdf, indices, base_name: str, scale: float, quality: int, max_edge: int, engine,
+    *, text_layers=None, empty_images=None,
 ) -> dict:
-    """Render, read and release one scanned page at a time.
+    """Read one file at a time, releasing PDFium's lock during recognition.
 
-    Page images are deliberately not kept: only the recognised text and its
-    boxes survive, which is what keeps a large scan inside an 8 GiB machine.
-    The pdfium lock is held for the render only -- recognition is pure ONNX and
-    holding the process-global lock across it would stall every other PDF.
+    Only empty pages retain JPEG bytes when unary output needs their images.
+    Successful and failed pages release their image before the next render.
     """
     results = {}
-    for index in indices:
-        with _PDFIUM_LOCK:
-            page = pdf[index]
+    with parser_worker_limit("pdf_ocr", CONFIG.pdf_render_max_workers):
+        for index in indices:
+            with _PDFIUM_LOCK:
+                page = pdf[index]
+                try:
+                    if text_layers is not None:
+                        text_layers[index] = _ocr_native_text(page)
+                    image_bytes = _render_page_to_jpeg(page, scale, quality, max_edge)
+                finally:
+                    _close_pdfium_resource(page)
             try:
-                image_bytes = _render_page_to_jpeg(
-                    page, _ocr_render_scale(scale), quality, max_edge
-                )
+                result = engine.recognize(image_bytes)
+                results[index] = result
+                if empty_images is not None and result.status == "empty":
+                    empty_images[index] = image_bytes
             finally:
-                _close_pdfium_resource(page)
-        try:
-            results[index] = engine.recognize(image_bytes)
-        finally:
-            del image_bytes
+                del image_bytes
     return results
+
+
+def _ocr_native_text(page) -> str:
+    """Preserve visible native text without reintroducing filtered hidden glyphs."""
+    import pypdfium2.raw as raw
+
+    try:
+        if _page_has_filtered_text(page, raw):
+            return _extract_layout_text(page, raw, fallback_plain=False)
+        return _extract_page_text(page)
+    except Exception:
+        # Broken native text is one reason the document reached this fallback.
+        # Rendering and OCR can still recover the visible page independently.
+        logger.debug("native text unavailable for OCR page", exc_info=True)
+        return ""
 
 
 def _ocr_status(result):
@@ -2254,12 +2268,16 @@ def _ocr_text_keeps_layer(text_layer: str, result) -> str:
     """Text for a page that had some text before being reclassified.
 
     Recognition is authoritative for the body, but a header or preamble line it
-    missed is still real text. Keep the original layer only when recognition
-    found nothing, so nothing usable is thrown away.
+    missed is still real text. Keep lines recognition missed, without duplicating
+    lines it already read.
     """
-    if result.status == "ok":
-        return ""
-    return text_layer.strip()
+    if result.status != "ok":
+        return text_layer.strip()
+    recognised = re.sub(r"\s+", "", result.text())
+    return "\n".join(
+        line.strip() for line in text_layer.splitlines()
+        if line.strip() and re.sub(r"\s+", "", line) not in recognised
+    )
 
 
 class PDFScannedParser(BaseParser):
@@ -2280,23 +2298,20 @@ class PDFScannedParser(BaseParser):
         candidate = LocalOCREngine.from_env()
         return candidate if candidate.availability() is None else None
 
-    def _render_and_read(self, content: bytes, indices, scale, quality, base_name):
+    def _render_and_read(self, content: bytes, indices, scale, quality, base_name,
+                         *, include_images=True):
         """Render the given pages and read them, keeping only text."""
         import pypdfium2 as pdfium
 
         engine = self._engine()
         results: dict = {}
         rendered: dict = {}
+        text_layers: dict = {}
         began = time.monotonic()
-        # The lock covers pdfium work only. Opening and counting are guarded
-        # here; ``_ocr_scanned_pages`` takes it again per page, so it must not
-        # be held across the call (the lock is not re-entrant).
-        with _PDFIUM_LOCK, parser_worker_limit(
-            "pdf_render", CONFIG.pdf_render_max_workers
-        ):
+        with _PDFIUM_LOCK:
             pdf = pdfium.PdfDocument(content)
-        try:
             page_count = len(pdf)
+        try:
             indices = list(range(page_count)) if indices is None else indices
             if engine is not None:
                 results = _ocr_scanned_pages(
@@ -2307,6 +2322,8 @@ class PDFScannedParser(BaseParser):
                     quality,
                     CONFIG.pdf_render_max_edge,
                     engine,
+                    text_layers=text_layers,
+                    empty_images=rendered if include_images else None,
                 )
             else:
                 with _PDFIUM_LOCK, parser_worker_limit(
@@ -2329,9 +2346,9 @@ class PDFScannedParser(BaseParser):
             raise PDFScanUnreadable(
                 "all %d scanned pages failed local OCR" % len(indices)
             )
-        return page_count, results, rendered, elapsed_ms
+        return page_count, results, rendered, elapsed_ms, text_layers
 
-    def _assemble(self, page_count, results, rendered, elapsed_ms):
+    def _assemble(self, page_count, results, rendered, elapsed_ms, text_layers=None):
         """Build the document from recognised text, falling back to page images."""
         images = {}
         blocks = []
@@ -2356,6 +2373,11 @@ class PDFScannedParser(BaseParser):
             page_only = {"type": "pdf", "page": i + 1, "mapping": "exact"}
             result = results.get(i)
             recognised = _ocr_markdown(result) if result is not None else ""
+            if result is not None:
+                kept = _ocr_text_keeps_layer((text_layers or {}).get(i, ""), result)
+                if kept:
+                    start = place(kept)
+                    source_blocks.extend(page_blocks(kept, start, i + 1, [], None))
             if recognised:
                 start = place(recognised)
                 source_blocks.append(_ocr_page_block(i + 1, recognised, result, start))
@@ -2404,10 +2426,10 @@ class PDFScannedParser(BaseParser):
             "on" if self._engine() is not None else "off",
         )
         try:
-            page_count, results, rendered, elapsed_ms = self._render_and_read(
+            page_count, results, rendered, elapsed_ms, text_layers = self._render_and_read(
                 content, None, scale, quality, base_name
             )
-            return self._assemble(page_count, results, rendered, elapsed_ms)
+            return self._assemble(page_count, results, rendered, elapsed_ms, text_layers)
         except Exception as e:
             logger.exception("PDFScannedParser failed to parse PDF: %s", e)
             raise e
@@ -2438,14 +2460,15 @@ class PDFScannedParser(BaseParser):
         engine = self._engine()
         results: dict = {}
         elapsed_ms = 0
+        text_layers = {}
         if engine is not None:
-            _, results, _rendered, elapsed_ms = self._render_and_read(
-                content, indices, scale, quality, base_name
+            _, results, _rendered, elapsed_ms, text_layers = self._render_and_read(
+                content, indices, scale, quality, base_name, include_images=False
             )
-        document = self._assemble(page_count, results, {}, elapsed_ms)
+        document = self._assemble(page_count, results, {}, elapsed_ms, text_layers)
         pending = indices
         if engine is not None:
-            pending = [i for i in indices if _ocr_status(results.get(i)) != "ok"]
+            pending = [i for i in indices if _ocr_status(results.get(i)) == "empty"]
         image_count = len(document.images or {}) + len(pending)
         if not pending or page_count == 0:
             return ParsedDocumentStream(document=document, image_count=image_count)
@@ -2558,10 +2581,9 @@ class PDFParser(BaseParser):
             return stream
 
         try:
-            with _PDFIUM_LOCK:
-                document, scanned_indices = self._route_locked(
-                    content, include_scanned_images=False
-                )
+            document, scanned_indices = self._route_locked(
+                content, include_scanned_images=False
+            )
         except PDFScanUnreadable:
             raise
         except Exception:
@@ -2586,7 +2608,7 @@ class PDFParser(BaseParser):
             (document.metadata or {}).get("ocr_status_by_page") or "{}"
         )
         pending_images = [
-            i for i in scanned_indices if status_by_page.get(str(i + 1)) != "ok"
+            i for i in scanned_indices if status_by_page.get(str(i + 1)) not in ("ok", "failed")
         ]
         image_count = len(document.images or {}) + len(pending_images)
         if not pending_images:
@@ -2612,12 +2634,7 @@ class PDFParser(BaseParser):
         )
 
     def _route(self, content: bytes) -> Document:
-        # Serialize all pdfium work: see _PDFIUM_LOCK. Holding it for the whole
-        # route (both the text pass and the render pass) is what prevents the
-        # concurrent-upload deadlock; the trailing markdown assembly is cheap
-        # pure-Python so keeping it inside the lock costs nothing meaningful.
-        with _PDFIUM_LOCK:
-            document, _scanned_indices = self._route_locked(content)
+        document, _scanned_indices = self._route_locked(content)
         return document
 
     def _route_locked(
@@ -2630,83 +2647,85 @@ class PDFParser(BaseParser):
         scale = max(1, CONFIG.pdf_render_dpi) / 72
         quality = _normalize_image_quality(CONFIG.pdf_jpeg_quality)
 
-        pdf = pdfium.PdfDocument(content)
+        with _PDFIUM_LOCK:
+            pdf = pdfium.PdfDocument(content)
         images: dict = {}
         try:
-            page_count = len(pdf)
+            with _PDFIUM_LOCK:
+                page_count = len(pdf)
 
-            # Pass 1: cheap text extraction + image-area classification.
-            texts: list = []
-            classes: list = []
-            vector_clips: dict = {}
-            line_boxes: dict = {}
-            geometries: dict = {}
-            for i in range(page_count):
-                page = pdf[i]
-                try:
-                    geometries[i] = _page_geometry(page)
-                    plain = _extract_page_text(page)
-                    ratio = _page_image_area_ratio(page, pdfium_r)
-                    cls = _classify_page(
-                        ratio,
-                        len(plain.strip()),
-                        _ambiguous_text_area(page, ratio, len(plain.strip()), pdfium_r),
-                    )
-                    # Layout reconstruction only pays off (and is only spent) on
-                    # native text pages; scanned pages are rendered, not read.
-                    if cls == "text" and LAYOUT_ORDERING:
-                        plain_well_formed = _plain_is_well_formed(plain)
-                        if plain_well_formed and not _page_has_filtered_text(
-                            page, pdfium_r
-                        ):
-                            text = plain
-                        else:
-                            layout, filtered_text, table_hint = _extract_layout_text(
-                                page, pdfium_r, return_metadata=True
-                            )
-                            if filtered_text:
-                                # The plain layer may contain hidden or
-                                # off-page prompt-injection text.  Once the
-                                # layout path proves that filtering occurred,
-                                # never re-introduce that layer as a fallback.
-                                text = layout
-                            elif layout and not _should_prefer_plain(
-                                plain, layout, allow_structured_rows=table_hint
+                # Pass 1: cheap text extraction + image-area classification.
+                texts: list = []
+                classes: list = []
+                vector_clips: dict = {}
+                line_boxes: dict = {}
+                geometries: dict = {}
+                for i in range(page_count):
+                    page = pdf[i]
+                    try:
+                        geometries[i] = _page_geometry(page)
+                        plain = _extract_page_text(page)
+                        ratio = _page_image_area_ratio(page, pdfium_r)
+                        cls = _classify_page(
+                            ratio,
+                            len(plain.strip()),
+                            _ambiguous_text_area(page, ratio, len(plain.strip()), pdfium_r),
+                        )
+                        # Layout reconstruction only pays off (and is only spent) on
+                        # native text pages; scanned pages are rendered, not read.
+                        if cls == "text" and LAYOUT_ORDERING:
+                            plain_well_formed = _plain_is_well_formed(plain)
+                            if plain_well_formed and not _page_has_filtered_text(
+                                page, pdfium_r
                             ):
-                                text = layout
-                            else:
                                 text = plain
-                    else:
-                        text = plain
-                    if cls == "text":
-                        clips = _extract_vector_figure_clips(
-                            page,
-                            i,
-                            plain,
-                            pdfium_r,
-                            base_name,
-                            scale,
-                            quality,
-                            CONFIG.pdf_render_max_edge,
-                        )
-                        if clips:
-                            vector_clips[i] = clips
-                            for ref_path, b64, _y, _cap in clips:
-                                images[ref_path] = b64
-                    text = _postprocess_pdf_text(text)
-                    if cls == "text" and SOURCE_BOXES:
-                        line_boxes[i] = _page_line_boxes(page, pdfium_r)
-                    if cls == "text" and vector_clips.get(i):
-                        text = _inject_figure_markdown_before_captions(
-                            text, vector_clips[i]
-                        )
-                finally:
-                    _close_pdfium_resource(page)
-                texts.append(text)
-                classes.append(cls)
+                            else:
+                                layout, filtered_text, table_hint = _extract_layout_text(
+                                    page, pdfium_r, return_metadata=True
+                                )
+                                if filtered_text:
+                                    # The plain layer may contain hidden or
+                                    # off-page prompt-injection text.  Once the
+                                    # layout path proves that filtering occurred,
+                                    # never re-introduce that layer as a fallback.
+                                    text = layout
+                                elif layout and not _should_prefer_plain(
+                                    plain, layout, allow_structured_rows=table_hint
+                                ):
+                                    text = layout
+                                else:
+                                    text = plain
+                        else:
+                            text = _ocr_native_text(page) if cls == "scanned" else plain
+                        if cls == "text":
+                            clips = _extract_vector_figure_clips(
+                                page,
+                                i,
+                                plain,
+                                pdfium_r,
+                                base_name,
+                                scale,
+                                quality,
+                                CONFIG.pdf_render_max_edge,
+                            )
+                            if clips:
+                                vector_clips[i] = clips
+                                for ref_path, b64, _y, _cap in clips:
+                                    images[ref_path] = b64
+                        text = _postprocess_pdf_text(text)
+                        if cls == "text" and SOURCE_BOXES:
+                            line_boxes[i] = _page_line_boxes(page, pdfium_r)
+                        if cls == "text" and vector_clips.get(i):
+                            text = _inject_figure_markdown_before_captions(
+                                text, vector_clips[i]
+                            )
+                    finally:
+                        _close_pdfium_resource(page)
+                    texts.append(text)
+                    classes.append(cls)
 
-            texts = _strip_repeating_lines(texts, classes)
-            scanned_indices = [i for i, c in enumerate(classes) if c == "scanned"]
+                texts = _strip_repeating_lines(texts, classes)
+                scanned_indices = [i for i, c in enumerate(classes) if c == "scanned"]
 
             # Pass 2: read scanned pages. Recognition is local CPU work, so it
             # happens here rather than in the Go application, and it happens for
@@ -2742,16 +2761,15 @@ class PDFParser(BaseParser):
                     "all %d scanned pages failed local OCR" % len(scanned_indices)
                 )
 
-            # A page keeps its image unless recognition produced text: "no text
-            # found" is not "this page needs no image" -- a photograph or a
-            # diagram has none, and dropping the page would lose it entirely.
+            # Empty results retain page images (photos and diagrams may have no
+            # text); failed pages use visible notes and must not reach VLM.
             image_indices = [
                 i
                 for i in scanned_indices
-                if _ocr_status(ocr_results.get(i)) != "ok"
+                if _ocr_status(ocr_results.get(i)) not in ("ok", "failed")
             ]
             if image_indices and include_scanned_images:
-                with parser_worker_limit("pdf_render", CONFIG.pdf_render_max_workers):
+                with _PDFIUM_LOCK, parser_worker_limit("pdf_render", CONFIG.pdf_render_max_workers):
                     rendered = _render_scanned_pages(
                         pdf,
                         content,
@@ -2765,15 +2783,17 @@ class PDFParser(BaseParser):
             # Pass 3: extract embedded figures from native text pages so the Go
             # App can OCR/caption them (logos/watermarks/tiny images filtered).
             embedded: dict = {}
-            if EXTRACT_EMBEDDED_IMAGES:
-                embedded = _extract_embedded_images(
-                    pdf, classes, pdfium_r, base_name, quality
-                )
-                for refs in embedded.values():
-                    for ref_path, b64, _y in refs:
-                        images[ref_path] = b64
+            with _PDFIUM_LOCK:
+                if EXTRACT_EMBEDDED_IMAGES:
+                    embedded = _extract_embedded_images(
+                        pdf, classes, pdfium_r, base_name, quality
+                    )
+                    for refs in embedded.values():
+                        for ref_path, b64, _y in refs:
+                            images[ref_path] = b64
         finally:
-            _close_pdfium_resource(pdf)
+            with _PDFIUM_LOCK:
+                _close_pdfium_resource(pdf)
 
         # Assemble markdown in reading order, recording where each page's
         # text lands so citations can point back at the page (and paragraph).
@@ -2799,6 +2819,13 @@ class PDFParser(BaseParser):
                 page_filename = f"{base_name}_page_{i+1}.jpg"
                 result = ocr_results.get(i)
                 recognised = _ocr_markdown(result) if result is not None else ""
+                if result is not None:
+                    kept = _ocr_text_keeps_layer(texts[i], result)
+                    if kept:
+                        start = place(kept)
+                        source_blocks.extend(
+                            page_blocks(kept, start, i + 1, [], geometries.get(i))
+                        )
                 if recognised:
                     start = place(recognised)
                     source_blocks.append(
@@ -2810,12 +2837,6 @@ class PDFParser(BaseParser):
                     # layer it already had (a running header is still real text)
                     # and leave a visible note, but no page image: that is the
                     # trade accepted with the local-OCR switch.
-                    kept = _ocr_text_keeps_layer(texts[i], result)
-                    if kept:
-                        start = place(kept)
-                        source_blocks.extend(
-                            page_blocks(kept, start, i + 1, [], geometries.get(i))
-                        )
                     note = _ocr_placeholders({i: result}, page_count).get(i + 1)
                     if note:
                         start = place(note)

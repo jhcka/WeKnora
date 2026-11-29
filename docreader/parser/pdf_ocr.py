@@ -22,6 +22,7 @@ import logging
 import os
 import threading
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -107,7 +108,13 @@ class LocalOCREngine:
     def from_env(cls, env: Optional[Dict[str, str]] = None) -> "LocalOCREngine":
         source = os.environ if env is None else env
         config = cls.config_from_env(source)
-        return cls(enabled=config["enabled"], threads=config["threads"])
+        return cls._configured(config["enabled"], config["threads"])
+
+    @classmethod
+    @lru_cache(maxsize=4)
+    def _configured(cls, enabled: bool, threads: int) -> "LocalOCREngine":
+        # The facade survives document parsers; its recognizers remain thread-local.
+        return cls(enabled=enabled, threads=threads)
 
     @staticmethod
     def config_from_env(env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
