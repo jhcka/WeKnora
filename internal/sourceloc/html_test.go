@@ -90,3 +90,16 @@ func TestAlignHTMLDoesNotLoseVisibleHeadingWhenParserPrependsTitle(t *testing.T)
 		t.Fatal("visible body heading lost its locator")
 	}
 }
+
+func TestHTMLDecorativeTailCannotCitePrecedingText(t *testing.T) {
+	markdown := "微信\n\n*◆* ◆\n\n下一段正文"
+	blocks, err := AlignHTML([]byte(`<p>微信</p><p>◆ ◆</p><p>下一段正文</p>`), markdown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := runeIndex(markdown, "*◆*")
+	end := runeIndex(markdown, "下一段")
+	if got := NewIndex(markdown, blocks).Locators(start, end); len(got) != 0 {
+		t.Fatalf("decorative-only tail cited preceding text: %+v", got)
+	}
+}
