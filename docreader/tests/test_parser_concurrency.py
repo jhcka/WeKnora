@@ -1,9 +1,11 @@
 import base64
 import io
+import os
 import threading
 import time
 import unittest
 import uuid
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -12,6 +14,16 @@ from docreader.parser.pdf_parser import PDFScannedParser, _normalize_image_quali
 
 
 class ParserConcurrencyTest(unittest.TestCase):
+    """The scanned-parser image assertions here pin the pre-OCR contract."""
+
+    def setUp(self):
+        super().setUp()
+        # Local OCR replaces page images with text by default; these tests are
+        # about the image contract, so they run with it off.
+        patcher = patch.dict(os.environ, {"DOCREADER_PDF_OCR": "0"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_parser_worker_limit_serializes_work(self):
         limiter_name = f"test-{uuid.uuid4()}"
         active_workers = 0

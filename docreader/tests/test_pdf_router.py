@@ -70,6 +70,118 @@ class ClassifyPageTest(unittest.TestCase):
         # No image, no text -> not rendered as an image.
         self.assertEqual(_classify_page(0.0, 0), "text")
 
+    def test_header_only_page_is_scanned_not_text(self):
+        # Measured on a control page: a 35-character running header over a body
+        # image covering 27.9% of the page. The old rule only looked at the
+        # character count and classified this as text, silently dropping the
+        # body image (and therefore the page's real content).
+        self.assertEqual(_classify_page(0.279, 35, text_area_ratio=0.004), "scanned")
+
+    def test_header_only_page_with_wide_text_band_stays_text(self):
+        # Same image coverage, but the text really covers the page: a dense
+        # text page must not be pushed through OCR.
+        self.assertEqual(_classify_page(0.279, 35, text_area_ratio=0.35), "text")
+
+    def test_sparse_text_without_area_signal_keeps_old_behaviour(self):
+        # Callers that only know the character count keep the old verdict.
+        self.assertEqual(_classify_page(0.3, 12), "text")
+
+
+class PageTextAreaRatioTest(unittest.TestCase):
+    def test_sums_text_object_boxes_over_page_area(self):
+        class _Raw:
+            FPDF_PAGEOBJ_TEXT = 1
+            FPDF_PAGEOBJ_IMAGE = 3
+
+        class _Obj:
+            def __init__(self, kind, bounds):
+                self.type = kind
+                self._bounds = bounds
+
+            def get_bounds(self):
+                return self._bounds
+
+        class _Page:
+            def __init__(self):
+                self._objs = [
+                    _Obj(1, (0, 0, 10, 10)),
+                    _Obj(1, (20, 20, 30, 40)),
+                    _Obj(3, (0, 0, 100, 100)),
+                ]
+
+            def get_size(self):
+                return (100, 100)
+
+            def get_objects(self):
+                return list(self._objs)
+
+        # Only text objects count: 100 + 200 px^2 over 10,000 px^2.
+        self.assertAlmostEqual(pdf_parser._page_text_area_ratio(_Page(), _Raw), 0.03)
+
+    def test_unreadable_objects_count_as_zero_not_crash(self):
+        class _Raw:
+            FPDF_PAGEOBJ_TEXT = 1
+            FPDF_PAGEOBJ_IMAGE = 3
+
+        class _Obj:
+            type = 1
+
+            def get_bounds(self):
+                raise RuntimeError("bad object")
+
+        class _Page:
+            def get_size(self):
+                return (100, 100)
+
+            def get_objects(self):
+                return [_Obj()]
+
+        self.assertEqual(pdf_parser._page_text_area_ratio(_Page(), _Raw), 0.0)
+
+    def test_text_area_is_capped_at_one(self):
+        class _Raw:
+            FPDF_PAGEOBJ_TEXT = 1
+
+        class _Obj:
+            type = 1
+
+            def get_bounds(self):
+                return (0, 0, 100, 100)
+
+        class _Page:
+            def get_size(self):
+                return (10, 10)
+
+            def get_objects(self):
+                return [_Obj(), _Obj()]
+
+        self.assertEqual(pdf_parser._page_text_area_ratio(_Page(), _Raw), 1.0)
+
+    def test_ambiguous_pages_only_measure_text_area_in_the_open_band(self):
+        class _Raw:
+            FPDF_PAGEOBJ_TEXT = 1
+            FPDF_PAGEOBJ_IMAGE = 3
+
+        class _Page:
+            measured = 0
+
+            def get_size(self):
+                return (100, 100)
+
+            def get_objects(self):
+                _Page.measured += 1
+                return []
+
+        _Page.measured = 0
+        # Decided by the cheap signals: no glyph walk at all.
+        self.assertEqual(pdf_parser._ambiguous_text_area(_Page(), 0.9, 800, _Raw), 1.0)
+        self.assertEqual(pdf_parser._ambiguous_text_area(_Page(), 0.02, 800, _Raw), 1.0)
+        self.assertEqual(pdf_parser._ambiguous_text_area(_Page(), 0.3, 2, _Raw), 1.0)
+        self.assertEqual(_Page.measured, 0)
+        # Open band: measured.
+        self.assertEqual(pdf_parser._ambiguous_text_area(_Page(), 0.3, 40, _Raw), 0.0)
+        self.assertEqual(_Page.measured, 1)
+
 
 class RenderedPageEncodingTest(unittest.TestCase):
     def test_encoding_releases_raw_pages_as_it_builds_response_images(self):
@@ -87,7 +199,23 @@ class RenderedPageEncodingTest(unittest.TestCase):
         )
 
 
-class PDFStreamTest(unittest.TestCase):
+class OCRDisabledMixin:
+    """Run the document-level tests with local OCR switched off.
+
+    These tests pin the pre-existing contract: scanned pages come back as page
+    images for the Go application to read. Local OCR changes that contract
+    deliberately, so the old behaviour is now the "OCR off" behaviour and is
+    exercised here; the "OCR on" behaviour lives in test_pdf_ocr_pipeline.
+    """
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch.dict(os.environ, {"DOCREADER_PDF_OCR": "0"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class PDFStreamTest(OCRDisabledMixin, unittest.TestCase):
     def test_router_streams_scanned_pages_without_materializing_images(self):
         content = _make_image_only_pdf(2)
         real_render = pdf_parser._render_page_to_jpeg
@@ -908,7 +1036,7 @@ class MixedGlyphHeightLayoutTest(unittest.TestCase):
         self.assertEqual(layout.strip(), "Tom B. Brown")
 
 
-class PDFRouterIntegrationTest(unittest.TestCase):
+class PDFRouterIntegrationTest(OCRDisabledMixin, unittest.TestCase):
     def test_well_formed_plain_text_does_not_restore_outside_cropbox_text(self):
         import pypdfium2 as pdfium
 
@@ -971,7 +1099,7 @@ class PDFRouterIntegrationTest(unittest.TestCase):
             )
 
 
-class ForceScannedTest(unittest.TestCase):
+class ForceScannedTest(OCRDisabledMixin, unittest.TestCase):
     """Tests for the force-scanned PDF parsing mode."""
 
     def test_default_text_pdf_is_not_force_scanned(self):
