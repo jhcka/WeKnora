@@ -85,6 +85,11 @@ SCAN_MIN_CHARS_PER_PAGE = _env_int("DOCREADER_PDF_SCAN_MIN_CHARS", 10)
 # A near-empty-text page is only rendered as an image if it actually contains
 # some image content (avoids rendering genuinely blank pages).
 _LOW_TEXT_IMAGE_RATIO = 0.1
+# Minimum share of the page area that the text glyph boxes must cover for the
+# page to count as a text page when it also carries a large image. A running
+# header over a body scan measures ~0.004; a dense text page with a figure
+# measures well above this.
+TEXT_COVERAGE_MIN = _env_float("DOCREADER_PDF_TEXT_COVERAGE_MIN", 0.02)
 
 # --- Embedded figure extraction (text pages) ------------------------------
 # Native pages can embed figures/charts. We surface them as image references so
@@ -192,15 +197,23 @@ def _normalize_image_quality(quality: int) -> int:
     return min(95, max(1, quality))
 
 
-def _classify_page(image_area_ratio: float, text_len: int) -> str:
+def _classify_page(
+    image_area_ratio: float, text_len: int, text_area_ratio: float = 1.0
+) -> str:
     """Classify a page as ``"scanned"`` or ``"text"``.
 
     Image-area coverage is the primary signal; a sparse text layer combined with
-    some image content is the secondary signal.
+    some image content is the secondary signal. The tertiary signal is how much
+    of the page the text actually covers: a running header over a body scan
+    carries a few dozen characters but almost no text area, and treating it as a
+    text page would drop the scanned body silently. Callers that cannot measure
+    the text area pass no ratio, which keeps the previous verdict.
     """
     if image_area_ratio >= SCAN_IMAGE_AREA_RATIO:
         return "scanned"
     if text_len < SCAN_MIN_CHARS_PER_PAGE and image_area_ratio >= _LOW_TEXT_IMAGE_RATIO:
+        return "scanned"
+    if image_area_ratio >= _LOW_TEXT_IMAGE_RATIO and text_area_ratio < TEXT_COVERAGE_MIN:
         return "scanned"
     return "text"
 
@@ -225,6 +238,50 @@ def _page_image_area_ratio(page, raw) -> float:
         except Exception:
             continue
     return image_area / page_area
+
+
+def _page_text_area_ratio(page, raw) -> float:
+    """Return the fraction of the page area covered by text glyph boxes.
+
+    Sums each glyph's box instead of computing a union: overlapping boxes only
+    inflate the ratio, and callers compare it against a floor, so an
+    overestimate is the safe direction. Unreadable objects count as no area.
+    """
+    width, height = page.get_size()
+    page_area = float(width) * float(height)
+    if page_area <= 0:
+        return 0.0
+
+    text_area = 0.0
+    for obj in page.get_objects():
+        try:
+            if obj.type == raw.FPDF_PAGEOBJ_TEXT:
+                left, bottom, right, top = obj.get_bounds()
+                text_area += abs((right - left) * (top - bottom))
+        except Exception:
+            continue
+    return min(text_area / page_area, 1.0)
+
+
+def _has_no_usable_trait(image_area_ratio: float, text_len: int) -> bool:
+    """True when the cheap signals already decide the page with no ambiguity."""
+    return (
+        image_area_ratio >= SCAN_IMAGE_AREA_RATIO
+        or (text_len < SCAN_MIN_CHARS_PER_PAGE and image_area_ratio >= _LOW_TEXT_IMAGE_RATIO)
+        or image_area_ratio < _LOW_TEXT_IMAGE_RATIO
+    )
+
+
+def _ambiguous_text_area(page, image_area_ratio: float, text_len: int, raw) -> float:
+    """Measure the text coverage only for pages the cheap signals leave open.
+
+    Walking every glyph costs a full page pass, so it is spent only in the
+    ambiguous band: the page carries an image large enough to matter and enough
+    characters that the sparse-text rule no longer applies.
+    """
+    if _has_no_usable_trait(image_area_ratio, text_len):
+        return 1.0
+    return _page_text_area_ratio(page, raw)
 
 
 def _extract_page_text(page) -> str:
@@ -2359,7 +2416,11 @@ class PDFParser(BaseParser):
                     geometries[i] = _page_geometry(page)
                     plain = _extract_page_text(page)
                     ratio = _page_image_area_ratio(page, pdfium_r)
-                    cls = _classify_page(ratio, len(plain.strip()))
+                    cls = _classify_page(
+                        ratio,
+                        len(plain.strip()),
+                        _ambiguous_text_area(page, ratio, len(plain.strip()), pdfium_r),
+                    )
                     # Layout reconstruction only pays off (and is only spent) on
                     # native text pages; scanned pages are rendered, not read.
                     if cls == "text" and LAYOUT_ORDERING:
