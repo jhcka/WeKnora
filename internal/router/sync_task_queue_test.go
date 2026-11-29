@@ -332,3 +332,206 @@ func TestLiteTaskInspectorAnswersQueueProbesAndCancelsQueued(t *testing.T) {
 
 	close(releaseFirst)
 }
+
+func TestSyncTaskExecutorSerializesTemporaryDocumentWithKnowledgeParse(t *testing.T) {
+	t.Run("knowledge_then_temporary", func(t *testing.T) {
+		executor := NewSyncTaskExecutor()
+		defer executor.Shutdown(context.Background())
+
+		var activeCount int32
+		var maxObserved int32
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		secondStarted := make(chan struct{})
+		doneCh := make(chan string, 2)
+
+		trackConcurrency := func() func() {
+			cur := atomic.AddInt32(&activeCount, 1)
+			for {
+				prev := atomic.LoadInt32(&maxObserved)
+				if cur <= prev || atomic.CompareAndSwapInt32(&maxObserved, prev, cur) {
+					break
+				}
+			}
+			return func() { atomic.AddInt32(&activeCount, -1) }
+		}
+
+		executor.RegisterHandler(types.TypeDocumentProcess, func(ctx context.Context, task *asynq.Task) error {
+			defer trackConcurrency()()
+			close(firstStarted)
+			<-releaseFirst
+			doneCh <- "doc"
+			return nil
+		})
+		executor.RegisterHandler(types.TypeTemporaryDocumentProcess, func(ctx context.Context, task *asynq.Task) error {
+			defer trackConcurrency()()
+			close(secondStarted)
+			doneCh <- "temp"
+			return nil
+		})
+
+		kbTask := asynq.NewTask(types.TypeDocumentProcess, []byte(`{"knowledge_id":"k-1"}`), asynq.MaxRetry(0))
+		tempTask := asynq.NewTask(types.TypeTemporaryDocumentProcess, []byte(`{"tenant_id":1,"document_id":"doc-1"}`), asynq.MaxRetry(0))
+
+		if _, err := executor.Enqueue(kbTask); err != nil {
+			t.Fatalf("enqueue kbTask: %v", err)
+		}
+		<-firstStarted
+		if _, err := executor.Enqueue(tempTask); err != nil {
+			t.Fatalf("enqueue tempTask: %v", err)
+		}
+
+		select {
+		case <-secondStarted:
+			t.Fatal("temporary document parse ran in parallel with active knowledge parse")
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		snap := executor.QueueSnapshot()
+		if len(snap.Active) != 1 || snap.Active[0].KnowledgeID != "k-1" {
+			t.Fatalf("active = %+v, want [k-1]", snap.Active)
+		}
+		if len(snap.Queued) != 1 || snap.Queued[0].TaskType != types.TypeTemporaryDocumentProcess {
+			t.Fatalf("queued = %+v, want temporary document task queued", snap.Queued)
+		}
+
+		close(releaseFirst)
+		for _, want := range []string{"doc", "temp"} {
+			select {
+			case got := <-doneCh:
+				if got != want {
+					t.Fatalf("completed = %q, want %q", got, want)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for %s", want)
+			}
+		}
+		if got := atomic.LoadInt32(&maxObserved); got != 1 {
+			t.Fatalf("maxObserved = %d, want 1", got)
+		}
+	})
+
+	t.Run("temporary_then_temporary", func(t *testing.T) {
+		executor := NewSyncTaskExecutor()
+		defer executor.Shutdown(context.Background())
+
+		var activeCount int32
+		var maxObserved int32
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		secondStarted := make(chan struct{})
+
+		executor.RegisterHandler(types.TypeTemporaryDocumentProcess, func(ctx context.Context, task *asynq.Task) error {
+			cur := atomic.AddInt32(&activeCount, 1)
+			for {
+				prev := atomic.LoadInt32(&maxObserved)
+				if cur <= prev || atomic.CompareAndSwapInt32(&maxObserved, prev, cur) {
+					break
+				}
+			}
+			defer atomic.AddInt32(&activeCount, -1)
+
+			if extractDocumentID(task.Type(), task.Payload()) == "doc-1" {
+				close(firstStarted)
+				<-releaseFirst
+			} else {
+				close(secondStarted)
+			}
+			return nil
+		})
+
+		t1 := asynq.NewTask(types.TypeTemporaryDocumentProcess, []byte(`{"tenant_id":1,"document_id":"doc-1"}`), asynq.MaxRetry(0))
+		t2 := asynq.NewTask(types.TypeTemporaryDocumentProcess, []byte(`{"tenant_id":1,"document_id":"doc-2"}`), asynq.MaxRetry(0))
+		if _, err := executor.Enqueue(t1); err != nil {
+			t.Fatalf("enqueue t1: %v", err)
+		}
+		<-firstStarted
+		if _, err := executor.Enqueue(t2); err != nil {
+			t.Fatalf("enqueue t2: %v", err)
+		}
+
+		select {
+		case <-secondStarted:
+			t.Fatal("second temporary document parse ran in parallel with first")
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		close(releaseFirst)
+		select {
+		case <-secondStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("second temporary document never ran")
+		}
+		if got := atomic.LoadInt32(&maxObserved); got != 1 {
+			t.Fatalf("maxObserved = %d, want 1", got)
+		}
+	})
+}
+
+func TestSyncTaskExecutorTemporaryDocumentIdentityDoesNotSpoofKnowledgeID(t *testing.T) {
+	executor := NewSyncTaskExecutor()
+	defer executor.Shutdown(context.Background())
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	ranDoc2 := make(chan struct{})
+	executor.RegisterHandler(types.TypeDocumentProcess, func(ctx context.Context, task *asynq.Task) error {
+		close(firstStarted)
+		<-releaseFirst
+		return nil
+	})
+	executor.RegisterHandler(types.TypeTemporaryDocumentProcess, func(ctx context.Context, task *asynq.Task) error {
+		close(ranDoc2)
+		return nil
+	})
+
+	blocker := asynq.NewTask(types.TypeDocumentProcess, []byte(`{"knowledge_id":"k-busy"}`), asynq.MaxRetry(0))
+	tempTask := asynq.NewTask(types.TypeTemporaryDocumentProcess, []byte(`{"tenant_id":1,"document_id":"shared-id"}`), asynq.MaxRetry(0))
+	if _, err := executor.Enqueue(blocker); err != nil {
+		t.Fatalf("enqueue blocker: %v", err)
+	}
+	<-firstStarted
+	if _, err := executor.Enqueue(tempTask); err != nil {
+		t.Fatalf("enqueue tempTask: %v", err)
+	}
+
+	snap := executor.QueueSnapshot()
+	if len(snap.Queued) != 1 {
+		t.Fatalf("queued len = %d, want 1", len(snap.Queued))
+	}
+	if snap.Queued[0].KnowledgeID != "" {
+		t.Fatalf("temporary task spoofed KnowledgeID = %q, want empty", snap.Queued[0].KnowledgeID)
+	}
+	if snap.Queued[0].DocumentID != "shared-id" {
+		t.Fatalf("temporary task DocumentID = %q, want shared-id", snap.Queued[0].DocumentID)
+	}
+
+	kIDs, err := executor.QueuedKnowledgeIDs(context.Background())
+	if err != nil {
+		t.Fatalf("QueuedKnowledgeIDs: %v", err)
+	}
+	if _, ok := kIDs["shared-id"]; ok {
+		t.Fatalf("temporary document ID leaked into QueuedKnowledgeIDs: %+v", kIDs)
+	}
+	if cancelled := executor.CancelQueuedTasksForKnowledge("shared-id"); cancelled != 0 {
+		t.Fatalf("CancelQueuedTasksForKnowledge(shared-id) = %d, want 0", cancelled)
+	}
+
+	dIDs, err := executor.QueuedDocumentIDs(context.Background())
+	if err != nil {
+		t.Fatalf("QueuedDocumentIDs: %v", err)
+	}
+	if _, ok := dIDs["shared-id"]; !ok {
+		t.Fatalf("expected shared-id in QueuedDocumentIDs, got %+v", dIDs)
+	}
+	if cancelled := executor.CancelQueuedTasksForDocument("shared-id"); cancelled != 1 {
+		t.Fatalf("CancelQueuedTasksForDocument(shared-id) = %d, want 1", cancelled)
+	}
+
+	close(releaseFirst)
+	select {
+	case <-ranDoc2:
+		t.Fatal("cancelled temporary document task should not have executed")
+	case <-time.After(100 * time.Millisecond):
+	}
+}

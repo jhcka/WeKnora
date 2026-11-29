@@ -27,6 +27,7 @@ type SyncTaskQueueEntry struct {
 	TaskID      string    `json:"task_id"`
 	TaskType    string    `json:"task_type"`
 	KnowledgeID string    `json:"knowledge_id,omitempty"`
+	DocumentID  string    `json:"document_id,omitempty"`
 	Position    int       `json:"position"`
 	EnqueuedAt  time.Time `json:"enqueued_at"`
 }
@@ -80,6 +81,7 @@ func resolveLiteParseConcurrency() int {
 func isSerializedParseTask(taskType string) bool {
 	switch taskType {
 	case types.TypeDocumentProcess,
+		types.TypeTemporaryDocumentProcess,
 		types.TypeChunkExtract,
 		types.TypeImageMultimodal:
 		return true
@@ -97,6 +99,19 @@ func extractKnowledgeID(payload []byte) string {
 	}
 	if err := json.Unmarshal(payload, &obj); err == nil {
 		return obj.KnowledgeID
+	}
+	return ""
+}
+
+func extractDocumentID(taskType string, payload []byte) string {
+	if taskType != types.TypeTemporaryDocumentProcess || len(payload) == 0 {
+		return ""
+	}
+	var obj struct {
+		DocumentID string `json:"document_id"`
+	}
+	if err := json.Unmarshal(payload, &obj); err == nil {
+		return obj.DocumentID
 	}
 	return ""
 }
@@ -246,21 +261,31 @@ func (e *SyncTaskExecutor) QueueSnapshot() SyncQueueSnapshot {
 // Active tasks are included for parity with the asynq inspector, which scans
 // pending/scheduled/retry/active.
 func (e *SyncTaskExecutor) QueuedKnowledgeIDs(_ context.Context) (map[string]struct{}, error) {
+	return e.queuedIDs(func(entry SyncTaskQueueEntry) string { return entry.KnowledgeID }), nil
+}
+
+// QueuedDocumentIDs returns temporary document IDs currently queued or active in
+// the Lite parse executor without conflating them with knowledge IDs.
+func (e *SyncTaskExecutor) QueuedDocumentIDs(_ context.Context) (map[string]struct{}, error) {
+	return e.queuedIDs(func(entry SyncTaskQueueEntry) string { return entry.DocumentID }), nil
+}
+
+func (e *SyncTaskExecutor) queuedIDs(extract func(SyncTaskQueueEntry) string) map[string]struct{} {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
 	out := make(map[string]struct{}, len(e.parseQueue)+len(e.activeParse))
 	for _, item := range e.parseQueue {
-		if item.entry.KnowledgeID != "" {
-			out[item.entry.KnowledgeID] = struct{}{}
+		if id := extract(item.entry); id != "" {
+			out[id] = struct{}{}
 		}
 	}
 	for _, entry := range e.activeParse {
-		if entry.KnowledgeID != "" {
-			out[entry.KnowledgeID] = struct{}{}
+		if id := extract(entry); id != "" {
+			out[id] = struct{}{}
 		}
 	}
-	return out, nil
+	return out
 }
 
 // CancelQueuedTasksForKnowledge removes queued parse tasks referencing
@@ -271,13 +296,30 @@ func (e *SyncTaskExecutor) CancelQueuedTasksForKnowledge(knowledgeID string) int
 	if knowledgeID == "" {
 		return 0
 	}
+	return e.cancelQueuedTasks(func(entry SyncTaskQueueEntry) bool {
+		return entry.KnowledgeID == knowledgeID
+	})
+}
+
+// CancelQueuedTasksForDocument removes queued temporary-document parse tasks
+// matching documentID and releases their reserved task IDs.
+func (e *SyncTaskExecutor) CancelQueuedTasksForDocument(documentID string) int {
+	if documentID == "" {
+		return 0
+	}
+	return e.cancelQueuedTasks(func(entry SyncTaskQueueEntry) bool {
+		return entry.DocumentID == documentID
+	})
+}
+
+func (e *SyncTaskExecutor) cancelQueuedTasks(match func(SyncTaskQueueEntry) bool) int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	kept := e.parseQueue[:0]
 	deleted := 0
 	for _, item := range e.parseQueue {
-		if item.entry.KnowledgeID == knowledgeID {
+		if match(item.entry) {
 			if item.idKey != "" {
 				delete(e.pendingIDs, item.idKey)
 			}
@@ -422,6 +464,7 @@ func (e *SyncTaskExecutor) Enqueue(task *asynq.Task, opts ...asynq.Option) (*asy
 				TaskID:      taskID,
 				TaskType:    task.Type(),
 				KnowledgeID: extractKnowledgeID(task.Payload()),
+				DocumentID:  extractDocumentID(task.Type(), task.Payload()),
 				EnqueuedAt:  time.Now(),
 			},
 			task:           task,
