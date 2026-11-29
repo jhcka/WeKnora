@@ -11,51 +11,64 @@ const COMMON_ENTITIES: Record<string, string> = {
   nbsp: '\u00a0',
 }
 
-/** Visible text projection of raw HTML source: tags dropped, common entities
- * decoded. pos[i] is the source code-point offset of the i-th UTF-16 code
- * unit of text, so a match in `text` maps back to a range in the source. */
-export function projectVisibleText(source: string): { text: string; pos: number[] } {
-  let text = ''
-  const pos: number[] = []
-  const push = (ch: string, at: number) => {
-    text += ch
-    for (let k = 0; k < ch.length; k++) pos.push(at)
+/** Visible text with UTF-16 projection indexes mapped to source code points. */
+export function projectVisibleText(source: string): { text: string; pos: number[]; endPos: number[] } {
+  let text = '', rune = 0, i = 0, inHead = false
+  const pos: number[] = [], endPos: number[] = []
+  const push = (value: string, start: number, end: number) => {
+    text += value
+    for (let k = 0; k < value.length; k++) { pos.push(start); endPos.push(end) }
   }
-  let i = 0
+  const advance = (end: number) => {
+    rune += Array.from(source.slice(i, end)).length
+    i = end
+  }
   while (i < source.length) {
-    const c = source[i]
-    if (c === '<') {
-      i = tagEnd(source, i)
+    if (source.startsWith('<!--', i)) {
+      const close = source.indexOf('-->', i + 4)
+      advance(close < 0 ? source.length : close + 3)
       continue
     }
-    if (c === '&') {
-      const semi = source.indexOf(';', i + 1)
-      if (semi > i && semi - i <= 10) {
-        const name = source.slice(i + 1, semi)
+    if (source[i] === '<' && /^<(?:[a-z/]|!|\?)/i.test(source.slice(i, i + 2))) {
+      let end = tagEnd(source, i)
+      const tag = /^<(\/?)([a-z][a-z0-9:-]*)(?=[\s/>])/i.exec(source.slice(i, end))
+      const name = tag?.[2]?.toLowerCase()
+      if (name === 'head') inHead = tag?.[1] !== '/'
+      else if (name && tag?.[1] !== '/' && inHead && !['html', 'base', 'basefont', 'bgsound', 'link', 'meta', 'title', 'noscript', 'noframes', 'script', 'style', 'template'].includes(name)) inHead = false
+      if (tag?.[1] !== '/' && name && ['script', 'style', 'title'].includes(name)) {
+        const close = new RegExp('</\\s*' + name + '\\s*>', 'ig')
+        close.lastIndex = end
+        end = close.exec(source) ? close.lastIndex : source.length
+      }
+      advance(end)
+      continue
+    }
+    if (inHead) {
+      if (/\s/.test(source[i]!)) { advance(i + 1); continue }
+      inHead = false
+    }
+    if (source[i] === '&') {
+      const entity = /^&(#(?:x[0-9a-f]+|[0-9]+)|[a-z]+);/i.exec(source.slice(i))
+      if (entity) {
+        const name = entity[1]!
+        let value = COMMON_ENTITIES[name]
         if (name[0] === '#') {
-          const code =
-            name[1] === 'x' || name[1] === 'X'
-              ? parseInt(name.slice(2), 16)
-              : parseInt(name.slice(1), 10)
-          if (Number.isFinite(code)) {
-            push(String.fromCodePoint(code), i)
-            i = semi + 1
-            continue
-          }
-        } else if (name in COMMON_ENTITIES) {
-          push(COMMON_ENTITIES[name]!, i)
-          i = semi + 1
+          const code = /^#x/i.test(name) ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10)
+          value = String.fromCodePoint(code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? code : 0xfffd)
+        }
+        if (value !== undefined) {
+          const end = i + entity[0].length
+          push(value, rune, rune + entity[0].length)
+          advance(end)
           continue
         }
       }
-      push(c, i)
-      i++
-      continue
     }
-    push(c, i)
-    i++
+    const char = String.fromCodePoint(source.codePointAt(i)!)
+    push(char, rune, rune + 1)
+    advance(i + char.length)
   }
-  return { text, pos }
+  return { text, pos, endPos }
 }
 
 /** Source code-point range covering the first quote that uniquely matches
@@ -64,15 +77,15 @@ export function locateInHtmlSource(
   source: string,
   quotes: string[],
 ): { start: number; end: number } | null {
-  const { text, pos } = projectVisibleText(source)
+  const { text, pos, endPos } = projectVisibleText(source)
   for (const quote of quotes) {
     if (!quote) continue
     const hit = findInText(text, quote)
     if (!hit) continue
     const start = pos[hit.start]
-    const end = pos[hit.end - 1]
+    const end = endPos[hit.end - 1]
     if (start === undefined || end === undefined) return null
-    return { start, end: end + 1 }
+    return { start, end }
   }
   return null
 }
@@ -105,13 +118,20 @@ export function locateHtmlSource(
     (l) => l.type === 'text' && !l.partial && (l.end || 0) > (l.start || 0),
   )
   if (valid.length) {
-    const ranges = valid
-      .map((l) => rangeForOffsets(code, l.start || 0, l.end || 0))
-      .filter((r): r is Range => {
-        if (!r) return false
-        const { text } = projectVisibleText(r.toString())
-        return !!l.quote && !!findInText(text, l.quote)
-      })
+    const projection = projectVisibleText(source)
+    const ranges = valid.flatMap((locator) => {
+      const start = locator.start || 0, end = locator.end || 0
+      if (!locator.quote) return []
+      // Validate with full-document visibility; a script's raw text alone
+      // would otherwise look like ordinary visible text.
+      let visible = ''
+      for (let i = 0; i < projection.text.length; i++) {
+        if (projection.pos[i]! >= start && projection.endPos[i]! <= end) visible += projection.text[i]
+      }
+      if (!findInText(visible, locator.quote)) return []
+      const range = rangeForOffsets(code, start, end)
+      return range ? [range] : []
+    })
     if (ranges.length) return ranges
   }
   const hit = locateInHtmlSource(source, quotes)

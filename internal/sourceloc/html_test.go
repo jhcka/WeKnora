@@ -45,3 +45,26 @@ func TestAlignHTMLBlocksAndEntities(t *testing.T) {
 		t.Errorf("want exactly one block from the paragraph text, got %d", firstCount)
 	}
 }
+
+func TestAlignHTMLUppercaseHiddenClose(t *testing.T) {
+	blocks, err := AlignHTML([]byte(`<HEAD><title>隐藏</title></HEAD><SCRIPT>隐藏</SCRIPT><p>可见正文</p>`), "可见正文")
+	if err != nil || len(blocks) != 1 {
+		t.Fatalf("uppercase close dropped body: blocks=%v err=%v", blocks, err)
+	}
+}
+
+func TestAlignHTMLOmittedHeadCloseAndLiteralLessThan(t *testing.T) {
+	for _, input := range []string{
+		`<html><head><title>标题</title><body><p>可见正文</p></body></html>`,
+		`<p>甲 < 乙，丙 > 丁。</p>`,
+	} {
+		markdown := "可见正文"
+		if strings.Contains(input, "甲") {
+			markdown = "甲 < 乙，丙 > 丁。"
+		}
+		blocks, err := AlignHTML([]byte(input), markdown)
+		if err != nil || len(blocks) != 1 {
+			t.Fatalf("lost visible body in %q: blocks=%v err=%v", input, blocks, err)
+		}
+	}
+}
