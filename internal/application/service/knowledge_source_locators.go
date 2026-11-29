@@ -23,9 +23,9 @@ func attachStructureBlocks(ctx context.Context, fileType string, data []byte, re
 		return
 	}
 	ft := strings.ToLower(strings.TrimPrefix(fileType, "."))
+	started := time.Now()
 	switch {
 	case sourceloc.SupportsStructure(ft):
-		started := time.Now()
 		blocks, err := sourceloc.AlignStructure(ft, data, result.MarkdownContent)
 		if err != nil {
 			logger.Warnf(ctx, "[SourceLocator] reading %s structure failed: %v", ft, err)
@@ -36,7 +36,23 @@ func attachStructureBlocks(ctx context.Context, fileType string, data []byte, re
 	case ft == "md" || ft == "markdown" || ft == "txt" || ft == "text":
 		if result.MarkdownContent == string(data) {
 			result.SourceBlocks = passThroughTextBlocks(result.MarkdownContent)
+			return
 		}
+		blocks, err := sourceloc.AlignText(string(data), result.MarkdownContent)
+		if err != nil {
+			logger.Warnf(ctx, "[SourceLocator] aligning %s text failed: %v", ft, err)
+			return
+		}
+		result.SourceBlocks = blocks
+		logger.Infof(ctx, "[SourceLocator] aligned %d %s blocks in %s", len(blocks), ft, time.Since(started))
+	case ft == "html" || ft == "htm" || ft == "xhtml":
+		blocks, err := sourceloc.AlignHTML(data, result.MarkdownContent)
+		if err != nil {
+			logger.Warnf(ctx, "[SourceLocator] aligning %s source failed: %v", ft, err)
+			return
+		}
+		result.SourceBlocks = blocks
+		logger.Infof(ctx, "[SourceLocator] aligned %d %s blocks in %s", len(blocks), ft, time.Since(started))
 	}
 }
 
