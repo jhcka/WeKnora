@@ -13,6 +13,13 @@ from docreader.config import CONFIG
 from docreader.models.document import Document
 from docreader.parser.docx2_parser import Docx2Parser
 from docreader.parser.docx_merge import fill_vertical_merged_cells_docx
+from docreader.utils.process_group import (
+    ProcessShutdownError,
+    communicate_owned,
+    is_shutting_down,
+    spawn_owned_process,
+    unregister_owned_process,
+)
 from docreader.utils.tempfile import TempDirContext, TempFileContext
 
 logger = logging.getLogger(__name__)
@@ -77,39 +84,57 @@ class SandboxExecutor:
         if self.proxy:
             logger.info(f"Using proxy: {self.proxy}")
 
-        is_posix = os.name == "posix"
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            # On POSIX, start a fresh group so a timed-out command can be
-            # terminated together with children it spawned (e.g. soffice.bin).
-            start_new_session=is_posix,
-        )
-        # On POSIX start_new_session makes the direct child the group leader, so
-        # retain this ID even if the direct child exits before cleanup starts.
-        process_group_id = process.pid if is_posix else None
+        owned = spawn_owned_process(cmd, popen_fn=subprocess.Popen, env=env)
+        process = owned.process
+        process_group_id = owned.pgid
 
         try:
-            stdout, stderr = process.communicate(timeout=self.default_timeout)
-            return stdout, stderr, process.returncode
+            stdout, stderr, returncode = communicate_owned(
+                owned, cmd, timeout=self.default_timeout
+            )
+            return stdout, stderr, returncode
         except subprocess.TimeoutExpired:
-            # Terminate the POSIX process group (or the direct child elsewhere),
-            # then reap with a bounded wait. Do not drain pipes here:
-            # communicate() waits for EOF and can hang if a descendant left
-            # the group (setsid) or otherwise kept a PIPE writer open.
-            try:
-                self._kill_timed_out_command(process, process_group_id)
-            finally:
-                self._reap_timed_out_process(process)
+            self._cleanup_failed_execution(owned)
             raise RuntimeError(
                 f"Command execution timeout after {self.default_timeout} seconds"
             )
+        except KeyboardInterrupt:
+            self._cleanup_failed_execution(owned, immediate_kill=True)
+            raise
+        except ProcessShutdownError:
+            self._cleanup_failed_execution(owned)
+            raise
+        except BaseException:
+            self._cleanup_failed_execution(owned)
+            if is_shutting_down():
+                raise ProcessShutdownError("Docreader server is shutting down")
+            raise
+
+    def _cleanup_failed_execution(
+        self, owned, *, immediate_kill: bool = False
+    ) -> None:
+        process = owned.process
+        process_group_id = owned.pgid
+        with owned.lock:
+            try:
+                self._kill_timed_out_command(
+                    process, process_group_id, immediate_kill=immediate_kill
+                )
+            finally:
+                self._reap_timed_out_process(process)
+                if getattr(process, "returncode", None) is not None:
+                    owned.reaped = True
+            unregister_owned_process(owned)
 
     def _kill_timed_out_command(
-        self, process: subprocess.Popen, process_group_id: Optional[int]
+        self,
+        process: subprocess.Popen,
+        process_group_id: Optional[int],
+        *,
+        immediate_kill: bool = False,
     ) -> None:
+        if getattr(process, "returncode", None) is not None:
+            return
         if process_group_id is None:
             try:
                 process.kill()
@@ -117,19 +142,16 @@ class SandboxExecutor:
                 pass
             return
 
+        if immediate_kill:
+            self._signal_process_group(process_group_id, signal.SIGKILL)
+            return
+
         self._signal_process_group(process_group_id, signal.SIGTERM)
-        grace_period = 0.5
-        grace_deadline = time.monotonic() + grace_period
-        try:
-            process.wait(timeout=grace_period)
-        except subprocess.TimeoutExpired:
-            pass
-        remaining_grace_period = grace_deadline - time.monotonic()
-        if remaining_grace_period > 0:
-            time.sleep(remaining_grace_period)
-        # The direct child can exit after SIGTERM while a descendant
-        # ignores it. Always finish the grace period with SIGKILL.
-        self._signal_process_group(process_group_id, signal.SIGKILL)
+        # Keep the direct child un-reaped across the grace window so the kernel
+        # cannot recycle process_group_id before SIGKILL finishes off survivors.
+        time.sleep(0.5)
+        if getattr(process, "returncode", None) is None:
+            self._signal_process_group(process_group_id, signal.SIGKILL)
 
     @staticmethod
     def _signal_process_group(process_group_id: int, sig: int) -> None:

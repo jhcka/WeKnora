@@ -13,7 +13,7 @@ from docreader.parser.doc_parser import SandboxExecutor
 
 
 def _mock_process(pid=4321):
-    process = Mock(pid=pid)
+    process = Mock(pid=pid, returncode=None)
     process.stdout = Mock()
     process.stderr = Mock()
     return process
@@ -95,10 +95,7 @@ class TestSandboxExecutorMock(unittest.TestCase):
     def test_posix_timeout_terminates_group_and_reaps_process(self):
         process = _mock_process()
         process.communicate.side_effect = [subprocess.TimeoutExpired(["soffice"], 1)]
-        process.wait.side_effect = [
-            subprocess.TimeoutExpired(["soffice"], 0.5),
-            0,
-        ]
+        process.wait.side_effect = [0]
 
         with (
             patch("docreader.parser.doc_parser.os.name", "posix"),
@@ -106,9 +103,6 @@ class TestSandboxExecutorMock(unittest.TestCase):
                 "docreader.parser.doc_parser.subprocess.Popen", return_value=process
             ) as popen,
             patch("docreader.parser.doc_parser.os.killpg") as killpg,
-            patch(
-                "docreader.parser.doc_parser.time.monotonic", side_effect=[0, 0.5]
-            ),
             patch("docreader.parser.doc_parser.time.sleep") as sleep,
         ):
             with self.assertRaisesRegex(RuntimeError, "timeout after 1"):
@@ -127,56 +121,56 @@ class TestSandboxExecutorMock(unittest.TestCase):
                 call(4321, signal.SIGKILL),
             ]
         )
-        sleep.assert_not_called()
+        sleep.assert_called_once_with(0.5)
         self.assertEqual(process.communicate.call_args_list, [call(timeout=1)])
-        self.assertEqual(
-            process.wait.call_args_list,
-            [call(timeout=0.5), call(timeout=1.0)],
-        )
+        self.assertEqual(process.wait.call_args_list, [call(timeout=1.0)])
         process.stdout.close.assert_called_once_with()
         process.stderr.close.assert_called_once_with()
 
     @unittest.skipUnless(os.name == "posix", "POSIX signals are required")
-    def test_posix_timeout_waits_full_grace_period_when_child_exits_early(self):
+    def test_posix_timeout_does_not_reap_leader_before_sigkill(self):
         process = _mock_process()
         process.communicate.side_effect = [subprocess.TimeoutExpired(["soffice"], 1)]
-        process.wait.side_effect = [0, 0]
+        process.wait.side_effect = [0]
 
+        events = []
         with (
             patch("docreader.parser.doc_parser.os.name", "posix"),
             patch(
                 "docreader.parser.doc_parser.subprocess.Popen", return_value=process
             ),
-            patch("docreader.parser.doc_parser.os.killpg") as killpg,
             patch(
-                "docreader.parser.doc_parser.time.monotonic", side_effect=[10, 10.2]
+                "docreader.parser.doc_parser.os.killpg",
+                side_effect=lambda pgid, sig: events.append(("killpg", pgid, sig)),
             ),
-            patch("docreader.parser.doc_parser.time.sleep") as sleep,
+            patch(
+                "docreader.parser.doc_parser.time.sleep",
+                side_effect=lambda d: events.append(("sleep", d)),
+            ),
         ):
+            orig_wait = process.wait
+            def tracked_wait(*args, **kwargs):
+                events.append(("wait", kwargs.get("timeout")))
+                return orig_wait(*args, **kwargs)
+            process.wait = tracked_wait
             with self.assertRaisesRegex(RuntimeError, "timeout after 1"):
                 SandboxExecutor(default_timeout=1)._execute_with_proxy(["soffice"])
 
-        self.assertAlmostEqual(sleep.call_args.args[0], 0.3)
-        killpg.assert_has_calls(
-            [
-                call(4321, signal.SIGTERM),
-                call(4321, signal.SIGKILL),
-            ]
-        )
-        self.assertEqual(process.communicate.call_args_list, [call(timeout=1)])
         self.assertEqual(
-            process.wait.call_args_list,
-            [call(timeout=0.5), call(timeout=1.0)],
+            events,
+            [
+                ("killpg", 4321, signal.SIGTERM),
+                ("sleep", 0.5),
+                ("killpg", 4321, signal.SIGKILL),
+                ("wait", 1.0),
+            ],
         )
 
     @unittest.skipUnless(os.name == "posix", "POSIX signals are required")
     def test_posix_timeout_reaps_when_group_already_exited(self):
         process = _mock_process()
         process.communicate.side_effect = [subprocess.TimeoutExpired(["soffice"], 1)]
-        process.wait.side_effect = [
-            subprocess.TimeoutExpired(["soffice"], 0.5),
-            0,
-        ]
+        process.wait.side_effect = [0]
 
         with (
             patch("docreader.parser.doc_parser.os.name", "posix"),
@@ -187,26 +181,20 @@ class TestSandboxExecutorMock(unittest.TestCase):
                 "docreader.parser.doc_parser.os.killpg",
                 side_effect=ProcessLookupError,
             ) as killpg,
-            patch(
-                "docreader.parser.doc_parser.time.monotonic", side_effect=[0, 0.5]
-            ),
             patch("docreader.parser.doc_parser.time.sleep") as sleep,
         ):
             with self.assertRaisesRegex(RuntimeError, "timeout after 1"):
                 SandboxExecutor(default_timeout=1)._execute_with_proxy(["soffice"])
 
         self.assertEqual(killpg.call_count, 2)
-        sleep.assert_not_called()
-        self.assertEqual(process.wait.call_args_list[-1], call(timeout=1.0))
+        sleep.assert_called_once_with(0.5)
+        self.assertEqual(process.wait.call_args_list, [call(timeout=1.0)])
 
     @unittest.skipUnless(os.name == "posix", "POSIX signals are required")
     def test_posix_timeout_reaps_when_killpg_raises_permission_error(self):
         process = _mock_process()
         process.communicate.side_effect = [subprocess.TimeoutExpired(["soffice"], 1)]
-        process.wait.side_effect = [
-            subprocess.TimeoutExpired(["soffice"], 0.5),
-            0,
-        ]
+        process.wait.side_effect = [0]
 
         with (
             patch("docreader.parser.doc_parser.os.name", "posix"),
@@ -217,17 +205,14 @@ class TestSandboxExecutorMock(unittest.TestCase):
                 "docreader.parser.doc_parser.os.killpg",
                 side_effect=PermissionError,
             ) as killpg,
-            patch(
-                "docreader.parser.doc_parser.time.monotonic", side_effect=[0, 0.5]
-            ),
             patch("docreader.parser.doc_parser.time.sleep") as sleep,
         ):
             with self.assertRaisesRegex(RuntimeError, "timeout after 1"):
                 SandboxExecutor(default_timeout=1)._execute_with_proxy(["soffice"])
 
         self.assertEqual(killpg.call_count, 2)
-        sleep.assert_not_called()
-        self.assertEqual(process.wait.call_args_list[-1], call(timeout=1.0))
+        sleep.assert_called_once_with(0.5)
+        self.assertEqual(process.wait.call_args_list, [call(timeout=1.0)])
         process.stdout.close.assert_called_once_with()
 
     @unittest.skipUnless(os.name == "posix", "POSIX signals are required")
@@ -235,7 +220,6 @@ class TestSandboxExecutorMock(unittest.TestCase):
         process = _mock_process()
         process.communicate.side_effect = [subprocess.TimeoutExpired(["soffice"], 1)]
         process.wait.side_effect = [
-            subprocess.TimeoutExpired(["soffice"], 0.5),
             subprocess.TimeoutExpired(["soffice"], 1.0),
             subprocess.TimeoutExpired(["soffice"], 1.0),
         ]
@@ -246,9 +230,6 @@ class TestSandboxExecutorMock(unittest.TestCase):
                 "docreader.parser.doc_parser.subprocess.Popen", return_value=process
             ),
             patch("docreader.parser.doc_parser.os.killpg"),
-            patch(
-                "docreader.parser.doc_parser.time.monotonic", side_effect=[0, 0.5]
-            ),
             patch("docreader.parser.doc_parser.time.sleep"),
         ):
             with self.assertRaisesRegex(RuntimeError, "timeout after 1"):

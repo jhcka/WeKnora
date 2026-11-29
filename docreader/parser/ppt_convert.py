@@ -9,6 +9,11 @@ import tempfile
 import time
 from pathlib import Path
 from docreader.parser.excel_convert import find_soffice, run_soffice
+from docreader.utils.process_group import (
+    ProcessShutdownError,
+    is_shutting_down,
+    wait_for_retry_or_shutdown,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +47,8 @@ def convert_ppt_to_pptx_bytes(content: bytes, suffix: str = ".ppt") -> bytes | N
 
     max_attempts = 3
     for attempt in range(1, max_attempts + 1):
+        if is_shutting_down():
+            return None
         with tempfile.TemporaryDirectory() as temp_dir, tempfile.TemporaryDirectory() as profile_dir:
             src = os.path.join(temp_dir, f"input{suffix}")
             with open(src, "wb") as handle:
@@ -60,6 +67,9 @@ def convert_ppt_to_pptx_bytes(content: bytes, suffix: str = ".ppt") -> bytes | N
             ]
             try:
                 result = run_soffice(cmd, timeout=120)
+            except ProcessShutdownError:
+                logger.info("LibreOffice PPT convert aborted due to server shutdown")
+                return None
             except (OSError, subprocess.TimeoutExpired) as exc:
                 logger.warning("LibreOffice PPT convert failed to start: %s", exc)
                 return None
@@ -73,7 +83,8 @@ def convert_ppt_to_pptx_bytes(content: bytes, suffix: str = ".ppt") -> bytes | N
                     stderr,
                 )
                 if attempt < max_attempts:
-                    time.sleep(0.5 * attempt)
+                    if wait_for_retry_or_shutdown(0.5 * attempt):
+                        return None
                     continue
                 return None
 
@@ -89,7 +100,8 @@ def convert_ppt_to_pptx_bytes(content: bytes, suffix: str = ".ppt") -> bytes | N
                     return converted
 
             if attempt < max_attempts:
-                time.sleep(0.5 * attempt)
+                if wait_for_retry_or_shutdown(0.5 * attempt):
+                    return None
     return None
 
 

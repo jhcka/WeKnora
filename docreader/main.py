@@ -31,6 +31,7 @@ from docreader.proto.docreader_pb2 import (
     ParserEngineInfo,
 )
 from docreader.source_wire import source_blocks_to_proto
+from docreader.utils.process_group import cleanup_owned_process_groups
 from docreader.utils.request import init_logging_request_id, request_id_context
 from docreader.utils.request_memory import RequestThreadPoolExecutor, track_request_size
 
@@ -184,6 +185,7 @@ class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
     def close(self):
         self._preprocess_runner.close()
         self._preprocess_executor.shutdown(wait=True, cancel_futures=True)
+        cleanup_owned_process_groups()
 
     def GetInfo(self, request, context):
         """Return metadata embedded in the image that runs this instance."""
