@@ -63,6 +63,11 @@ func (x *Index) Locators(start, end int) types.SourceLocators {
 		if quote == "" && b.Locator.Type != types.SourceLocatorPDF {
 			continue
 		}
+		// Text alignment ignores decorative markup. A chunk containing
+		// only that tail cannot cite the preceding word's source range.
+		if b.Locator.Type == types.SourceLocatorText && normalizeMarkdown(quote).text == "" {
+			continue
+		}
 		loc := b.Locator
 		loc.BBox = append([]float64(nil), loc.BBox...)
 		loc.Quote = quote
