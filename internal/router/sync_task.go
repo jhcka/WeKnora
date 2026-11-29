@@ -2,9 +2,12 @@ package router
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
+	"strconv"
 	"sync"
 	"time"
 	"unsafe"
@@ -19,21 +22,94 @@ import (
 	"go.uber.org/dig"
 )
 
-// SyncTaskExecutor executes tasks synchronously (in a goroutine) without Redis.
+// SyncTaskQueueEntry describes one active or queued document-processing task.
+type SyncTaskQueueEntry struct {
+	TaskID      string    `json:"task_id"`
+	TaskType    string    `json:"task_type"`
+	KnowledgeID string    `json:"knowledge_id,omitempty"`
+	Position    int       `json:"position"`
+	EnqueuedAt  time.Time `json:"enqueued_at"`
+}
+
+// SyncQueueSnapshot reports the current state of the Lite parse/OCR queue.
+type SyncQueueSnapshot struct {
+	Concurrency int                  `json:"concurrency"`
+	Active      []SyncTaskQueueEntry `json:"active"`
+	Queued      []SyncTaskQueueEntry `json:"queued"`
+}
+
+type queuedParseTask struct {
+	entry          SyncTaskQueueEntry
+	task           *asynq.Task
+	options        syncTaskOptions
+	idKey          string
+	handler        func(context.Context, *asynq.Task) error
+	onFinalFailure func(context.Context, *asynq.Task, error)
+}
+
+// SyncTaskExecutor executes tasks in-process without Redis.
 // Used in Lite mode as a drop-in replacement for *asynq.Client.
+// Heavy document parse/OCR tasks are serialized through a bounded FIFO queue
+// (default concurrency 1) so 8GB deployments do not run parallel parses.
 type SyncTaskExecutor struct {
-	mu         sync.RWMutex
-	handlers   map[string]func(context.Context, *asynq.Task) error
-	pendingIDs map[string]struct{}
+	mu               sync.RWMutex
+	handlers         map[string]func(context.Context, *asynq.Task) error
+	pendingIDs       map[string]struct{}
+	parseConcurrency int
+	parseQueue       []*queuedParseTask
+	activeParse      map[string]SyncTaskQueueEntry
+	parseNotify      chan struct{}
+	workersStarted   bool
+	baseCtx          context.Context
+	baseCancel       context.CancelFunc
 	// onFinalFailure mirrors the asynq dead-letter callback: it runs once a
 	// task exhausts its retries, so a document whose task gave up is marked
 	// failed instead of spinning until the housekeeping sweep.
 	onFinalFailure func(context.Context, *asynq.Task, error)
 }
 
+func resolveLiteParseConcurrency() int {
+	if raw := os.Getenv("WEKU_LITE_PARSE_CONCURRENCY"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 1
+}
+
+func isSerializedParseTask(taskType string) bool {
+	switch taskType {
+	case types.TypeDocumentProcess,
+		types.TypeChunkExtract,
+		types.TypeImageMultimodal:
+		return true
+	default:
+		return false
+	}
+}
+
+func extractKnowledgeID(payload []byte) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	var obj struct {
+		KnowledgeID string `json:"knowledge_id"`
+	}
+	if err := json.Unmarshal(payload, &obj); err == nil {
+		return obj.KnowledgeID
+	}
+	return ""
+}
+
 func NewSyncTaskExecutor() *SyncTaskExecutor {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &SyncTaskExecutor{
-		handlers: make(map[string]func(context.Context, *asynq.Task) error),
+		handlers:         make(map[string]func(context.Context, *asynq.Task) error),
+		parseConcurrency: resolveLiteParseConcurrency(),
+		activeParse:      make(map[string]SyncTaskQueueEntry),
+		parseNotify:      make(chan struct{}, 1),
+		baseCtx:          ctx,
+		baseCancel:       cancel,
 	}
 }
 
@@ -138,10 +214,173 @@ func (o syncTaskOptions) attemptContext(ctx context.Context) (context.Context, c
 	return context.WithDeadline(ctx, deadline)
 }
 
+// QueueSnapshot returns a point-in-time view of active and queued parse tasks.
+func (e *SyncTaskExecutor) QueueSnapshot() SyncQueueSnapshot {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	active := make([]SyncTaskQueueEntry, 0, len(e.activeParse))
+	for _, item := range e.activeParse {
+		item.Position = 0
+		active = append(active, item)
+	}
+	queued := make([]SyncTaskQueueEntry, 0, len(e.parseQueue))
+	for i, item := range e.parseQueue {
+		entry := item.entry
+		entry.Position = i + 1
+		queued = append(queued, entry)
+	}
+	conc := e.parseConcurrency
+	if conc <= 0 {
+		conc = 1
+	}
+	return SyncQueueSnapshot{
+		Concurrency: conc,
+		Active:      active,
+		Queued:      queued,
+	}
+}
+
+// QueuedKnowledgeIDs satisfies the queue inspector probe used by
+// HousekeepingService so Lite mode can report stall_state="queued".
+// Active tasks are included for parity with the asynq inspector, which scans
+// pending/scheduled/retry/active.
+func (e *SyncTaskExecutor) QueuedKnowledgeIDs(_ context.Context) (map[string]struct{}, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	out := make(map[string]struct{}, len(e.parseQueue)+len(e.activeParse))
+	for _, item := range e.parseQueue {
+		if item.entry.KnowledgeID != "" {
+			out[item.entry.KnowledgeID] = struct{}{}
+		}
+	}
+	for _, entry := range e.activeParse {
+		if entry.KnowledgeID != "" {
+			out[entry.KnowledgeID] = struct{}{}
+		}
+	}
+	return out, nil
+}
+
+// CancelQueuedTasksForKnowledge removes queued parse tasks referencing
+// knowledgeID from the in-memory queue and releases their reserved task IDs.
+// Active tasks cannot be cancelled: the checkpoint-based abort flag remains
+// the stop signal for those, mirroring Lite-mode semantics.
+func (e *SyncTaskExecutor) CancelQueuedTasksForKnowledge(knowledgeID string) int {
+	if knowledgeID == "" {
+		return 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	kept := e.parseQueue[:0]
+	deleted := 0
+	for _, item := range e.parseQueue {
+		if item.entry.KnowledgeID == knowledgeID {
+			if item.idKey != "" {
+				delete(e.pendingIDs, item.idKey)
+			}
+			deleted++
+			continue
+		}
+		kept = append(kept, item)
+	}
+	e.parseQueue = kept
+	return deleted
+}
+
+func (e *SyncTaskExecutor) releasePendingID(idKey string) {
+	if idKey == "" {
+		return
+	}
+	e.mu.Lock()
+	delete(e.pendingIDs, idKey)
+	e.mu.Unlock()
+}
+
+// Shutdown cancels in-flight and queued Lite tasks on application exit.
+// Queued entries are dropped and their reserved task IDs released so a
+// restart never sees stale pendingIDs conflicts.
+func (e *SyncTaskExecutor) Shutdown(_ context.Context) {
+	e.mu.Lock()
+	cancel := e.baseCancel
+	dropped := e.parseQueue
+	e.parseQueue = nil
+	for _, item := range dropped {
+		if item.idKey != "" {
+			delete(e.pendingIDs, item.idKey)
+		}
+	}
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (e *SyncTaskExecutor) ensureParseWorkersLocked() {
+	if e.workersStarted {
+		return
+	}
+	e.workersStarted = true
+	if e.parseNotify == nil {
+		e.parseNotify = make(chan struct{}, 1)
+	}
+	if e.activeParse == nil {
+		e.activeParse = make(map[string]SyncTaskQueueEntry)
+	}
+	if e.baseCtx == nil {
+		e.baseCtx, e.baseCancel = context.WithCancel(context.Background())
+	}
+	workers := e.parseConcurrency
+	if workers <= 0 {
+		workers = 1
+	}
+	for i := 0; i < workers; i++ {
+		go e.runParseWorker()
+	}
+}
+
+func (e *SyncTaskExecutor) popNextParseTask() (*queuedParseTask, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.parseQueue) == 0 {
+		return nil, false
+	}
+	next := e.parseQueue[0]
+	e.parseQueue = e.parseQueue[1:]
+	e.activeParse[next.entry.TaskID] = next.entry
+	return next, true
+}
+
+func (e *SyncTaskExecutor) finishActiveParseTask(taskID string) {
+	e.mu.Lock()
+	delete(e.activeParse, taskID)
+	e.mu.Unlock()
+}
+
+func (e *SyncTaskExecutor) runParseWorker() {
+	for {
+		if e.baseCtx != nil && e.baseCtx.Err() != nil {
+			return
+		}
+		item, ok := e.popNextParseTask()
+		if !ok {
+			select {
+			case <-e.baseCtx.Done():
+				return
+			case <-e.parseNotify:
+				continue
+			}
+		}
+		e.runTaskItem(item.task, item.options, item.entry.TaskID, item.idKey, item.handler, item.onFinalFailure)
+		e.finishActiveParseTask(item.entry.TaskID)
+	}
+}
+
 // Enqueue satisfies interfaces.TaskEnqueuer.
-// Instead of queuing to Redis, it dispatches the task to a goroutine.
-// Supports ProcessIn / ProcessAt (delay), MaxRetry, Timeout, Deadline and TaskID for
-// parity with asynq, whether they were given here or to asynq.NewTask.
+// Heavy document parse/OCR tasks are queued through a bounded FIFO worker pool
+// (default 1); lightweight tasks run immediately in a goroutine.
 func (e *SyncTaskExecutor) Enqueue(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error) {
 	e.mu.RLock()
 	handler, ok := e.handlers[task.Type()]
@@ -153,8 +392,6 @@ func (e *SyncTaskExecutor) Enqueue(task *asynq.Task, opts ...asynq.Option) (*asy
 	}
 
 	options := resolveSyncTaskOptions(task, opts)
-	maxRetry := options.maxRetry
-
 	taskID := uuid.New().String()
 	idKey := ""
 	if options.taskID != "" {
@@ -179,73 +416,178 @@ func (e *SyncTaskExecutor) Enqueue(task *asynq.Task, opts ...asynq.Option) (*asy
 		Type:  task.Type(),
 	}
 
-	go func() {
-		if idKey != "" {
-			defer func() {
-				e.mu.Lock()
-				delete(e.pendingIDs, idKey)
-				e.mu.Unlock()
-			}()
+	if isSerializedParseTask(task.Type()) {
+		item := &queuedParseTask{
+			entry: SyncTaskQueueEntry{
+				TaskID:      taskID,
+				TaskType:    task.Type(),
+				KnowledgeID: extractKnowledgeID(task.Payload()),
+				EnqueuedAt:  time.Now(),
+			},
+			task:           task,
+			options:        options,
+			idKey:          idKey,
+			handler:        handler,
+			onFinalFailure: onFinalFailure,
 		}
+		// A scheduled parse task waits outside the worker: sleeping inside
+		// runTaskItem would occupy the single parse slot for the whole delay.
 		if options.delay > 0 {
-			time.Sleep(options.delay)
+			item.options.delay = 0
+			go e.enqueueParseItemAfterDelay(item, options.delay)
+			return info, nil
 		}
+		e.enqueueParseItem(item)
+		return info, nil
+	}
 
-		// Tag as a background worker execution so the per-model concurrency
-		// governor throttles Lite-mode ingestion/enrichment LLM calls, mirroring
-		// the asynq backgroundTaskMiddleware in the Redis path.
-		ctx := types.WithBackgroundTask(context.Background())
-		start := time.Now()
-		logger.Infof(ctx, "[SyncTask] Executing task type=%s id=%s", task.Type(), taskID)
-
-		var lastErr error
-		var attemptCtx context.Context
-		for attempt := 0; attempt <= maxRetry; attempt++ {
-			if attempt > 0 {
-				backoff := time.Duration(attempt) * 5 * time.Second
-				if backoff > 30*time.Second {
-					backoff = 30 * time.Second
-				}
-				logger.Infof(ctx, "[SyncTask] Retrying task type=%s id=%s attempt=%d/%d backoff=%s",
-					task.Type(), taskID, attempt, maxRetry, backoff)
-				time.Sleep(backoff)
-			}
-
-			var cancel context.CancelFunc
-			attemptCtx, cancel = options.attemptContext(types.WithTaskRetryMetadata(ctx, attempt, maxRetry))
-			// An unrecovered panic here would take down the whole process.
-			lastErr = asynqdl.CallRecovered(attemptCtx, task, handler)
-			cancel()
-			if lastErr == nil {
-				logger.Infof(ctx, "[SyncTask] Task completed type=%s id=%s elapsed=%v",
-					task.Type(), taskID, time.Since(start))
-				return
-			}
-			if errors.Is(lastErr, asynq.SkipRetry) {
-				break
-			}
-		}
-
-		logger.Errorf(ctx, "[SyncTask] Task failed (exhausted retries) type=%s id=%s elapsed=%v err=%v",
-			task.Type(), taskID, time.Since(start), lastErr)
-		if onFinalFailure != nil {
-			// The attempt's own context may be past its deadline; the
-			// callback only writes status, so give it a fresh bound.
-			cbCtx, cancel := context.WithTimeout(context.WithoutCancel(attemptCtx), 30*time.Second)
-			defer cancel()
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						logger.Errorf(ctx, "[SyncTask] final-failure hook panicked for type=%s id=%s: %v",
-							task.Type(), taskID, r)
-					}
-				}()
-				onFinalFailure(cbCtx, task, lastErr)
-			}()
-		}
-	}()
-
+	go e.runTaskItem(task, options, taskID, idKey, handler, onFinalFailure)
 	return info, nil
+}
+
+func (e *SyncTaskExecutor) enqueueParseItem(item *queuedParseTask) {
+	e.mu.Lock()
+	e.ensureParseWorkersLocked()
+	e.parseQueue = append(e.parseQueue, item)
+	notify := e.parseNotify
+	e.mu.Unlock()
+	select {
+	case notify <- struct{}{}:
+	default:
+	}
+}
+
+func (e *SyncTaskExecutor) enqueueParseItemAfterDelay(item *queuedParseTask, delay time.Duration) {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	var done <-chan struct{}
+	if e.baseCtx != nil {
+		done = e.baseCtx.Done()
+	}
+	select {
+	case <-timer.C:
+		if done != nil {
+			select {
+			case <-done:
+				e.releasePendingID(item.idKey)
+				return
+			default:
+			}
+		}
+		e.enqueueParseItem(item)
+	case <-done:
+		e.releasePendingID(item.idKey)
+	}
+}
+
+func (e *SyncTaskExecutor) runTaskItem(
+	task *asynq.Task,
+	options syncTaskOptions,
+	taskID string,
+	idKey string,
+	handler func(context.Context, *asynq.Task) error,
+	onFinalFailure func(context.Context, *asynq.Task, error),
+) {
+	if idKey != "" {
+		defer e.releasePendingID(idKey)
+	}
+	// CallRecovered only covers the handler: a panic anywhere else here (or
+	// in a delayed-timer path) would kill the single parse worker and strand
+	// the rest of the queue. Convert any panic into the normal final-failure
+	// path so the slot is freed and the worker keeps draining.
+	var lastErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				lastErr = fmt.Errorf("task panicked: %v", r)
+				logger.Errorf(context.Background(), "[SyncTask] Task panicked type=%s id=%s: %v",
+					task.Type(), taskID, r)
+			}
+		}()
+		lastErr = e.runTaskAttempts(task, options, taskID, handler)
+	}()
+	if lastErr != nil {
+		e.invokeFinalFailure(task, taskID, lastErr, onFinalFailure)
+	}
+}
+
+func (e *SyncTaskExecutor) runTaskAttempts(
+	task *asynq.Task,
+	options syncTaskOptions,
+	taskID string,
+	handler func(context.Context, *asynq.Task) error,
+) error {
+	maxRetry := options.maxRetry
+	if options.delay > 0 {
+		time.Sleep(options.delay)
+	}
+
+	// Tag as a background worker execution so the per-model concurrency
+	// governor throttles Lite-mode ingestion/enrichment LLM calls, mirroring
+	// the asynq backgroundTaskMiddleware in the Redis path.
+	base := e.baseCtx
+	if base == nil {
+		base = context.Background()
+	}
+	ctx := types.WithBackgroundTask(base)
+	start := time.Now()
+	logger.Infof(ctx, "[SyncTask] Executing task type=%s id=%s", task.Type(), taskID)
+
+	var lastErr error
+	var attemptCtx context.Context
+	for attempt := 0; attempt <= maxRetry; attempt++ {
+		if attempt > 0 {
+			backoff := time.Duration(attempt) * 5 * time.Second
+			if backoff > 30*time.Second {
+				backoff = 30 * time.Second
+			}
+			logger.Infof(ctx, "[SyncTask] Retrying task type=%s id=%s attempt=%d/%d backoff=%s",
+				task.Type(), taskID, attempt, maxRetry, backoff)
+			time.Sleep(backoff)
+		}
+
+		var cancel context.CancelFunc
+		attemptCtx, cancel = options.attemptContext(types.WithTaskRetryMetadata(ctx, attempt, maxRetry))
+		lastErr = asynqdl.CallRecovered(attemptCtx, task, handler)
+		cancel()
+		if lastErr == nil {
+			logger.Infof(ctx, "[SyncTask] Task completed type=%s id=%s elapsed=%v",
+				task.Type(), taskID, time.Since(start))
+			return nil
+		}
+		if errors.Is(lastErr, asynq.SkipRetry) {
+			break
+		}
+	}
+	return lastErr
+}
+
+// invokeFinalFailure runs the dead-letter callback after the last failed
+// attempt (including a recovered panic). The attempt's own context may be
+// past its deadline; the callback only writes status, so give it a fresh
+// bound.
+func (e *SyncTaskExecutor) invokeFinalFailure(
+	task *asynq.Task,
+	taskID string,
+	lastErr error,
+	onFinalFailure func(context.Context, *asynq.Task, error),
+) {
+	logger.Errorf(context.Background(), "[SyncTask] Task failed (exhausted retries) type=%s id=%s err=%v",
+		task.Type(), taskID, lastErr)
+	if onFinalFailure == nil {
+		return
+	}
+	cbCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Errorf(cbCtx, "[SyncTask] final-failure hook panicked for type=%s id=%s: %v",
+					task.Type(), taskID, r)
+			}
+		}()
+		onFinalFailure(cbCtx, task, lastErr)
+	}()
 }
 
 type SyncTaskParams struct {
