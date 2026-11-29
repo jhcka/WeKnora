@@ -12,6 +12,7 @@ import { useI18n } from 'vue-i18n';
 import { sanitizeHTML, sanitizeMarkdownHTML, hydrateProtectedFileImages } from '@/utils/security';
 import { preparePptxPreview, isCompletePptxRender } from '@/utils/pptxPreview';
 import { findMarkdownSourceRange } from '@/utils/markdownSourceLocate';
+import { locateHtmlSource } from '@/utils/htmlSourceLocate';
 import { renderDocumentPreviewMarkdown } from '@/utils/documentPreviewMarkdown';
 import {
   neutralizeRelativePreviewImages,
@@ -915,6 +916,15 @@ function locateText(request: SourceLocateRequest): SourceLocateResult {
   // Validate stored offsets against their full quote. A manual edit or a
   // pretty-printed JSON document must not reuse offsets from another version.
   const locators = request.locators.filter((l) => l.type === 'text' && !l.partial && (l.end || 0) > (l.start || 0));
+  if (previewType.value === 'html') {
+    const ranges = locateHtmlSource(code, evidenceQuotes(request), request.locators);
+    if (ranges && ranges.length) {
+      commitMarks(ranges, []);
+      reveal(box, ranges[0]);
+      return { found: true, precise: true };
+    }
+    return locateQuote(code, box, evidenceQuotes(request));
+  }
   if (locators.length && previewType.value === 'text' && !shouldPrettyPrintJson(previewExt)) {
     const ranges = locators.map((l) => rangeForOffsets(code, l.start || 0, l.end || 0));
     if (ranges.every((r, i) => r && locators[i].quote && findInText(r.toString(), locators[i].quote!))) {
