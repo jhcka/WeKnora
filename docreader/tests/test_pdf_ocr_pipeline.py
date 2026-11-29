@@ -275,3 +275,70 @@ class ForceScannedTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EngineUnavailableTest(unittest.TestCase):
+    """A deployment without the engine must degrade, not fail every scan."""
+
+    def setUp(self):
+        self.pdf_bytes = _control_pdf()
+
+    def test_missing_engine_falls_back_to_page_images(self):
+        engine = pdf_ocr.LocalOCREngine(factory=None, enabled=True)
+        with patch.object(
+            pdf_ocr, "_package_version", side_effect=ImportError("no rapidocr")
+        ):
+            with patch.object(pdf_ocr.LocalOCREngine, "availability", return_value="missing"):
+                with patch.dict("os.environ", {"DOCREADER_PDF_OCR": "1"}, clear=False):
+                    parser = PDFParser(file_name="control.pdf", file_type="pdf")
+                    document = parser.parse_into_text(self.pdf_bytes)
+
+        # Pages came back as images rather than the document failing.
+        self.assertIn("![", document.content)
+        self.assertEqual(document.metadata["ocr_enabled"], "false")
+        self.assertIn("images/control_page_1.jpg", document.images)
+
+
+class RotatedPageLocatorTest(unittest.TestCase):
+    """The OCR box is in displayed-page space, which is what a viewer uses."""
+
+    def test_box_stays_inside_the_page_on_a_rotated_scan(self):
+        # A page whose /Rotate is 90 renders landscape; the locator must still
+        # be fractions of the displayed page, never negative or out of range.
+        body = _body_image(1000, 700)
+        buf = io.BytesIO()
+        body.save(buf, format="PDF", resolution=150)
+        try:
+            import pypdfium2 as pdfium
+
+            source = pdfium.PdfDocument.new()
+            try:
+                imported = pdfium.PdfDocument(buf.getvalue())
+                try:
+                    source.import_pages(imported)
+                finally:
+                    imported.close()
+                source[0].set_rotation(90)
+                out = io.BytesIO()
+                source.save(out)
+                rotated = out.getvalue()
+            finally:
+                source.close()
+        except Exception:
+            self.skipTest("pdfium build cannot set page rotation")
+
+        engine = pdf_ocr.LocalOCREngine(factory=_recognizer_factory([OCR_OK]))
+        with patch.dict("os.environ", {"DOCREADER_PDF_OCR": "1"}, clear=False):
+            parser = PDFParser(file_name="rotated.pdf", file_type="pdf", ocr_engine=engine)
+            document = parser.parse_into_text(rotated)
+
+        boxes = [
+            block["locator"]["bbox"]
+            for block in document.source_blocks
+            if block["locator"].get("type") == "pdf" and "bbox" in block["locator"]
+        ]
+        self.assertTrue(boxes, "the rotated page should still be locatable")
+        for box in boxes:
+            for value in box:
+                self.assertGreaterEqual(value, 0.0)
+                self.assertLessEqual(value, 1.0)

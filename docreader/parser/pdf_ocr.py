@@ -268,8 +268,19 @@ def _package_version(name: str) -> str:
     return metadata.version(name)
 
 
+_MODEL_DIGESTS_CACHE: Optional[Dict[str, str]] = None
+
+
 def _model_digests() -> Dict[str, str]:
-    """SHA-256 of every bundled model, so a result can name what read it."""
+    """SHA-256 of every bundled model, so a result can name what read it.
+
+    Cached for the life of the process: the models are installed files that do
+    not change while the server runs, and hashing 30 MiB per document would put
+    tens of milliseconds on every scan for no new information.
+    """
+    global _MODEL_DIGESTS_CACHE
+    if _MODEL_DIGESTS_CACHE is not None:
+        return _MODEL_DIGESTS_CACHE
     try:
         import rapidocr
     except Exception:
@@ -288,6 +299,7 @@ def _model_digests() -> Dict[str, str]:
                 digests[name] = hashlib.sha256(handle.read()).hexdigest()
         except OSError:
             continue
+    _MODEL_DIGESTS_CACHE = digests
     return digests
 
 
