@@ -1582,6 +1582,7 @@ func (s *wikiIngestService) mapOneDocument(
 		if summaryErr != nil {
 			s.tracker().FailSpan(ctx, summarySpan, "SUMMARY_FAILED", summaryErr.Error(), summaryErr)
 		} else {
+			summaryContent = cleanWikiSourceSuffixes(summaryContent, content)
 			sumLine, sumBody := splitSummaryLine(summaryContent)
 			s.tracker().EndSpan(ctx, summarySpan, types.JSONMap{
 				"chars":        utf8.RuneCountInString(summaryContent),
@@ -2225,6 +2226,8 @@ func (s *wikiIngestService) reduceSlugUpdatesOnce(
 		page.SourceRefs = newRefs
 	}
 
+	var sourceEvidence strings.Builder
+
 	if len(additions) > 0 {
 		// Resolve SourceChunks → chunk contents in a single batched query per
 		// knowledge ID, so the <new_information> block can quote the chunks
@@ -2257,6 +2260,8 @@ func (s *wikiIngestService) reduceSlugUpdatesOnce(
 				)
 			}
 			if cited != "" {
+				sourceEvidence.WriteString(cited)
+				sourceEvidence.WriteString("\n\n")
 				fmt.Fprintf(&newContentBuilder,
 					"<document>\n<title>%s</title>\n<content>\n**%s**: %s\n\n%s\n</content>\n</document>\n\n",
 					add.DocTitle, add.Item.Name, add.Item.Description, cited)
@@ -2384,6 +2389,13 @@ func (s *wikiIngestService) reduceSlugUpdatesOnce(
 			// encoded context back to their real slugs BEFORE the content is
 			// parsed/stored, so out_links reflect real pages again.
 			updatedContent = slugHandles.decodeContent(updatedContent)
+			if sourceEvidence.Len() > 0 {
+				evidence := sourceEvidence.String() + "\n\n" + remainingSourcesContent.String()
+				if len(retracts) == 0 {
+					evidence += "\n\n" + page.Content
+				}
+				updatedContent = cleanWikiSourceSuffixes(updatedContent, evidence)
+			}
 			updatedSummary, updatedBody := splitSummaryLine(updatedContent)
 			if updatedBody != "" {
 				page.Content = updatedBody

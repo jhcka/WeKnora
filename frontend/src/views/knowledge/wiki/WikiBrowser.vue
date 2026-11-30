@@ -622,7 +622,7 @@
               </div>
 
               <!-- Page footer: backlinks + sources -->
-              <footer v-if="!editingPage && (selectedPage.in_links?.length || parsedSourceRefs.length)"
+              <footer v-if="!editingPage && (selectedPage.in_links?.length || parsedSourceRefs.length || showUnlinkedSourceNotice)"
                 class="wiki-reader-footer">
                 <div v-if="selectedPage.in_links?.length" class="wiki-reader-footer-row">
                   <span class="wiki-reader-footer-label">{{ $t('knowledgeEditor.wikiBrowser.linkedFrom') }}</span>
@@ -635,11 +635,25 @@
                 </div>
                 <div v-if="parsedSourceRefs.length" class="wiki-reader-footer-row">
                   <span class="wiki-reader-footer-label">{{ $t('knowledgeEditor.wikiBrowser.sources') }}</span>
-                  <span class="wiki-reader-footer-value">
-                    <a v-for="ref in parsedSourceRefs" :key="ref.id" href="#" class="wiki-content-link"
-                      @click.prevent="emit('open-source-doc', ref.id)">
-                      {{ ref.title }}
-                    </a>
+                  <span class="wiki-reader-footer-value wiki-source-list">
+                    <span v-for="ref in parsedSourceRefs" :key="ref.sourceRef" class="wiki-source-item">
+                      <a v-if="ref.status === 'available'" href="#" class="wiki-content-link"
+                        @click.prevent="openSourceRef(ref)">
+                        {{ ref.title }}
+                      </a>
+                      <span v-else class="wiki-source-title">{{ ref.title }}</span>
+                      <span class="wiki-source-status" :data-status="ref.status">{{ sourceStatusLabel(ref.status) }}</span>
+                      <button v-if="ref.status === 'unavailable'" type="button" class="wiki-source-retry"
+                        @click="retrySourceRef(ref.sourceRef)">
+                        {{ $t('knowledgeEditor.wikiBrowser.sourceRetry') }}
+                      </button>
+                    </span>
+                  </span>
+                </div>
+                <div v-else-if="showUnlinkedSourceNotice" class="wiki-reader-footer-row">
+                  <span class="wiki-reader-footer-label">{{ $t('knowledgeEditor.wikiBrowser.sources') }}</span>
+                  <span class="wiki-reader-footer-value wiki-source-status">
+                    {{ $t('knowledgeEditor.wikiBrowser.sourceNotLinked') }}
                   </span>
                 </div>
               </footer>
@@ -1383,23 +1397,33 @@ const hasContentPages = computed(() => {
   return false
 })
 
-// Pipeline ingest stores source_refs as bare knowledge IDs (see wiki_ingest_batch)
-// so filenames do not leak into LLM citation strings. Resolve titles for display.
-const sourceRefTitleCache = reactive<Record<string, string>>({})
-let sourceRefTitleRequestSeq = 0
+type SourceAvailability = { status: 'checking' | 'available' | 'unavailable'; title?: string }
 
-function parseSourceRefEntry(ref: string): { id: string; title: string } {
+// Source refs are knowledge IDs (or legacy "id|title" values). The title is
+// only a display hint: a successful, matching detail lookup is the authority
+// for whether the existing preview action may be used.
+const sourceAvailabilityByKB = reactive<Record<string, SourceAvailability>>({})
+let sourceContextSequence = 0
+const sourceRequestSequence = new Map<string, number>()
+
+function sourceAvailabilityKey(knowledgeBaseId: string, id: string): string {
+  return JSON.stringify([knowledgeBaseId, id])
+}
+
+function parseSourceRefEntry(ref: string): { sourceRef: string; id: string; title: string; status: SourceAvailability['status'] } {
   const pipeIdx = ref.indexOf('|')
+  let id = ref
+  let declaredTitle = ''
   if (pipeIdx > 0) {
-    return { id: ref.substring(0, pipeIdx), title: ref.substring(pipeIdx + 1) }
+    id = ref.substring(0, pipeIdx)
+    declaredTitle = ref.substring(pipeIdx + 1)
   }
-  const cached = sourceRefTitleCache[ref]
-  if (cached) {
-    return { id: ref, title: cached }
-  }
+  const availability = sourceAvailabilityByKB[sourceAvailabilityKey(props.knowledgeBaseId, id)]
   return {
-    id: ref,
-    title: ref.length > 20 ? ref.substring(0, 8) + '...' : ref,
+    sourceRef: ref,
+    id,
+    title: availability?.title || declaredTitle || (id.length > 20 ? id.substring(0, 8) + '...' : id),
+    status: availability?.status || 'checking',
   }
 }
 
@@ -1408,30 +1432,66 @@ const parsedSourceRefs = computed(() => {
   return selectedPage.value.source_refs.map(parseSourceRefEntry)
 })
 
-async function hydrateSourceRefTitles(refs: string[]) {
-  const ids = refs.filter((ref) => ref.indexOf('|') < 0 && !sourceRefTitleCache[ref])
-  if (!ids.length) return
-  const seq = ++sourceRefTitleRequestSeq
-  for (const id of ids) {
-    try {
-      const res = await getKnowledgeDetails(id)
-      if (seq !== sourceRefTitleRequestSeq) return
-      const data = (res as any)?.data ?? res
-      const title = data?.title || data?.file_name || data?.fileName
-      if (title) sourceRefTitleCache[id] = title
-    } catch {
-      // Keep truncated-ID fallback when the doc was deleted or is inaccessible.
+const showUnlinkedSourceNotice = computed(() => {
+  const page = selectedPage.value
+  return !!page && page.page_type !== 'index' && page.slug !== 'index' && !(page.source_refs?.length)
+})
+
+function sourceStatusLabel(status: SourceAvailability['status']): string {
+  const key = status === 'available'
+    ? 'sourceAvailable'
+    : status === 'unavailable' ? 'sourceUnavailable' : 'sourceChecking'
+  return t(`knowledgeEditor.wikiBrowser.${key}`)
+}
+
+async function checkSourceRef(sourceRef: string, contextSequence: number) {
+  const pipeIdx = sourceRef.indexOf('|')
+  const id = pipeIdx > 0 ? sourceRef.substring(0, pipeIdx) : sourceRef
+  const declaredTitle = pipeIdx > 0 ? sourceRef.substring(pipeIdx + 1) : ''
+  const key = sourceAvailabilityKey(props.knowledgeBaseId, id)
+  const requestSequence = (sourceRequestSequence.get(key) || 0) + 1
+  sourceRequestSequence.set(key, requestSequence)
+  const knownTitle = declaredTitle || sourceAvailabilityByKB[key]?.title
+  sourceAvailabilityByKB[key] = { status: 'checking', ...(knownTitle ? { title: knownTitle } : {}) }
+
+  try {
+    const res = await getKnowledgeDetails(id)
+    if (contextSequence !== sourceContextSequence || sourceRequestSequence.get(key) !== requestSequence) return
+    const response = res as any
+    const data = response?.data
+    if (response?.success !== true || !data || typeof data !== 'object' || Array.isArray(data) ||
+      data.success === false || data.id !== id) {
+      sourceAvailabilityByKB[key] = { status: 'unavailable', ...(knownTitle ? { title: knownTitle } : {}) }
+      return
     }
+    const title = data.title || data.file_name || data.fileName || knownTitle
+    sourceAvailabilityByKB[key] = { status: 'available', ...(title ? { title } : {}) }
+  } catch {
+    if (contextSequence !== sourceContextSequence || sourceRequestSequence.get(key) !== requestSequence) return
+    sourceAvailabilityByKB[key] = { status: 'unavailable', ...(knownTitle ? { title: knownTitle } : {}) }
   }
 }
 
 watch(
-  () => selectedPage.value?.source_refs,
-  (refs) => {
-    if (refs?.length) hydrateSourceRefTitles(refs)
+  () => [props.knowledgeBaseId, selectedPage.value] as const,
+  ([, page]) => {
+    const contextSequence = ++sourceContextSequence
+    if (!page?.source_refs?.length) return
+    for (const sourceRef of new Set(page.source_refs)) {
+      void checkSourceRef(sourceRef, contextSequence)
+    }
   },
   { immediate: true },
 )
+
+function openSourceRef(ref: { id: string; sourceRef: string }) {
+  const availability = sourceAvailabilityByKB[sourceAvailabilityKey(props.knowledgeBaseId, ref.id)]
+  if (availability?.status === 'available') emit('open-source-doc', ref.id)
+}
+
+function retrySourceRef(sourceRef: string) {
+  void checkSourceRef(sourceRef, sourceContextSequence)
+}
 
 // Rendered content for graph drawer
 const graphDrawerContent = computed(() => {
@@ -6529,6 +6589,36 @@ onUnmounted(() => {
     border-bottom-style: solid;
     text-decoration: none !important;
   }
+}
+
+.wiki-source-list {
+  align-items: baseline;
+}
+
+.wiki-source-item {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.wiki-source-status {
+  color: var(--td-text-color-secondary);
+  font-size: var(--app-text-sm);
+}
+
+.wiki-source-retry {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--td-brand-color);
+  font: inherit;
+  font-size: var(--app-text-sm);
+  cursor: pointer;
+}
+
+.wiki-source-retry:hover {
+  text-decoration: underline;
 }
 
 // ── Empty states ──

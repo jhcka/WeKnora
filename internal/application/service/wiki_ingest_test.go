@@ -439,6 +439,45 @@ func TestGenerateWikiPageModifyUsesCacheableMessageLayout(t *testing.T) {
 	}
 }
 
+func TestWikiGenerationPromptsGroundShortChineseSourcesInCapturedRequests(t *testing.T) {
+	const source = "青禾合作社于2024年在宁波成立，负责维护三台冷藏设备。"
+	cases := []struct {
+		name string
+		tpl  string
+		data map[string]string
+	}{
+		{"summary", agent.WikiSummaryPrompt, map[string]string{"Content": source, "ExtractedSlugs": "", "Language": "Chinese"}},
+		{"legacy extraction", agent.WikiKnowledgeExtractPrompt, map[string]string{"Content": source, "PreviousSlugs": "", "Language": "Chinese"}},
+		{"candidate extraction", agent.WikiCandidateSlugPrompt, map[string]string{"Content": source, "PreviousSlugs": "", "Language": "Chinese", "Granularity": "STANDARD", "GranularityGuidance": ""}},
+		{"citation", agent.WikiChunkCitationPrompt, map[string]string{"CandidateSlugs": "entity/qinghe = 青禾合作社", "ChunksXML": `<c id="c001">` + source + `</c>`, "Language": "Chinese"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			model := &templateCaptureChatModel{response: "ok"}
+			if _, err := (&wikiIngestService{}).generateWithTemplate(context.Background(), model, tc.tpl, tc.data); err != nil {
+				t.Fatalf("generateWithTemplate() error = %v", err)
+			}
+			prompt := strings.Join(func() []string {
+				parts := make([]string, 0, len(model.messages))
+				for _, message := range model.messages {
+					parts = append(parts, message.Content)
+				}
+				return parts
+			}(), "\n")
+			for _, want := range []string{"青禾合作社于2024年在宁波成立", "Chinese", "source material", "Do not add facts"} {
+				if !strings.Contains(prompt, want) {
+					t.Errorf("captured %s prompt missing %q", tc.name, want)
+				}
+			}
+			for _, obsolete := range []string{"500-1500 words", "500–1500 words", "comprehensive summary", "## Key Takeaways"} {
+				if strings.Contains(prompt, obsolete) {
+					t.Errorf("captured %s prompt retains expansion pressure %q", tc.name, obsolete)
+				}
+			}
+		})
+	}
+}
+
 func TestAwaitWikiPromptWarmupBlocksFollowersUntilLeaderCompletes(t *testing.T) {
 	service := &wikiIngestService{}
 	release, err := service.awaitWikiPromptWarmup(context.Background(), "same-prefix")
