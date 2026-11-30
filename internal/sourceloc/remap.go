@@ -7,6 +7,7 @@ package sourceloc
 import (
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Tencent/WeKnora/internal/types"
 )
@@ -116,62 +117,129 @@ func (r *Remapper) lineLen(starts []int, total, j int) int {
 }
 
 // RemapBlocks re-aims blocks recorded against oldText at newText. Blocks
-// that collapse to nothing are dropped. When a source block genuinely
-// enclosed an image line outside its aligned text line (before or after),
-// the remapped range preserves that image ownership without expanding onto
-// unowned standalone images.
+// that collapse to nothing are dropped. When an image-aware semantic
+// projection proves oldText and newText differ only in URLs, line endings, or
+// markup wrappers, confirmed block boundaries (including genuinely owned
+// images) translate directly without swallowing unowned images. Otherwise
+// RemapBlocks falls back to full text alignment with image barriers.
 func RemapBlocks(blocks []types.SourceBlock, oldText, newText string) []types.SourceBlock {
 	if len(blocks) == 0 || oldText == newText {
 		return blocks
 	}
-	// Re-align full block text after markup/URL rewrites. Proportional
-	// interpolation can manufacture a location for deleted or changed content.
+	oldProj := projectSemantic(oldText)
+	newProj := projectSemantic(newText)
+	if sameSemanticProjection(oldProj, newProj) {
+		return remapByProjection(blocks, oldText, newText, oldProj, newProj)
+	}
+	// Projections differ (text/image added, deleted, or modified): fall back
+	// to full text verification with image barriers so unowned images and
+	// newly inserted text never inherit exact provenance.
 	oldRunes := []rune(oldText)
-	validBlocks := make([]types.SourceBlock, 0, len(blocks))
 	units := make([]Unit, 0, len(blocks))
 	for _, b := range blocks {
 		if b.Start < 0 || b.End > len(oldRunes) || b.End <= b.Start {
 			continue
 		}
 		text := normalizeMarkdown(string(oldRunes[b.Start:b.End])).text
-		validBlocks = append(validBlocks, b)
 		units = append(units, Unit{Text: text, Locator: b.Locator})
 	}
-	aligned, unitIdx := alignWithIndices(newText, units)
-	if len(aligned) == 0 {
-		return aligned
+	return Align(newText, units)
+}
+
+func sameSemanticProjection(a, b []semanticToken) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	var (
-		remapper *Remapper
-		newRunes []rune
-	)
-	for m := range aligned {
-		orig := validBlocks[unitIdx[m]]
-		if !hasImageSyntax(string(oldRunes[orig.Start:orig.End])) {
+	for i := range a {
+		if a[i].isImage != b[i].isImage || a[i].r != b[i].r {
+			return false
+		}
+	}
+	return true
+}
+
+func remapByProjection(
+	blocks []types.SourceBlock, oldText, newText string, oldProj, newProj []semanticToken,
+) []types.SourceBlock {
+	oldLen := utf8.RuneCountInString(oldText)
+	newRunes := []rune(newText)
+	sorted := append([]types.SourceBlock(nil), blocks...)
+	SortBlocks(sorted)
+
+	n := len(newProj)
+	prefixMaxNewEnd := make([]int, n+1)
+	for k := 0; k < n; k++ {
+		prefixMaxNewEnd[k+1] = max(prefixMaxNewEnd[k], newProj[k].end)
+	}
+	suffixMinNewStart := make([]int, n+1)
+	suffixMinNewStart[n] = len(newRunes)
+	for k := n - 1; k >= 0; k-- {
+		suffixMinNewStart[k] = min(suffixMinNewStart[k+1], newProj[k].start)
+	}
+	// oldProj is ordered by emission; alt tokens inside ![alt](url) sit inside
+	// the immediately following IMAGE token's [start, end), so suffixMinOldStart
+	// lets us stop scanning once no later token can start before b.End.
+	suffixMinOldStart := make([]int, len(oldProj)+1)
+	suffixMinOldStart[len(oldProj)] = oldLen
+	for k := len(oldProj) - 1; k >= 0; k-- {
+		suffixMinOldStart[k] = min(suffixMinOldStart[k+1], oldProj[k].start)
+	}
+
+	out := make([]types.SourceBlock, 0, len(sorted))
+	floor, cursor := 0, 0
+	for _, b := range sorted {
+		if b.Start < 0 || b.End > oldLen || b.End <= b.Start {
 			continue
 		}
-		if remapper == nil {
-			remapper = NewRemapper(oldText, newText)
-			newRunes = []rune(newText)
+		for cursor > 0 && oldProj[cursor-1].end > b.Start {
+			cursor--
 		}
-		minStart := 0
-		if m > 0 {
-			minStart = aligned[m-1].End
+		for cursor < len(oldProj) && oldProj[cursor].end <= b.Start {
+			cursor++
 		}
-		maxEnd := len(newRunes)
-		if m+1 < len(aligned) {
-			maxEnd = aligned[m+1].Start
+		lo, hi := -1, -1
+		for k := cursor; k < len(oldProj) && suffixMinOldStart[k] < b.End; k++ {
+			tok := oldProj[k]
+			if tok.end <= b.Start || tok.start >= b.End {
+				continue
+			}
+			if lo < 0 {
+				lo = k
+			}
+			hi = k
 		}
-		if mappedStart := max(minStart, remapper.Map(orig.Start)); mappedStart < aligned[m].Start &&
-			hasImageSyntax(string(newRunes[mappedStart:aligned[m].Start])) {
-			aligned[m].Start = mappedStart
+		if lo < 0 {
+			continue
 		}
-		if mappedEnd := min(maxEnd, remapper.Map(orig.End)); mappedEnd > aligned[m].End &&
-			hasImageSyntax(string(newRunes[aligned[m].End:mappedEnd])) {
-			aligned[m].End = mappedEnd
+		cursor = hi + 1
+
+		newStart, newEnd := newProj[lo].start, newProj[hi].end
+		minOldStart, maxOldEnd := oldProj[lo].start, oldProj[lo].end
+		for k := lo; k <= hi; k++ {
+			newStart = min(newStart, newProj[k].start)
+			newEnd = max(newEnd, newProj[k].end)
+			minOldStart = min(minOldStart, oldProj[k].start)
+			maxOldEnd = max(maxOldEnd, oldProj[k].end)
 		}
+		prevNewEnd := prefixMaxNewEnd[lo]
+		nextNewStart := suffixMinNewStart[hi+1]
+		if b.Start < minOldStart {
+			leadFloor := max(floor, prevNewEnd)
+			newStart = max(leadFloor, lineLeadStart(newRunes, newStart, leadFloor))
+		}
+		if b.End > maxOldEnd && newEnd < nextNewStart {
+			limit := trailingLimit(newRunes, newEnd, nextNewStart)
+			newEnd = trailingUnitEnd(newRunes, newEnd, limit)
+		}
+		if newEnd <= newStart {
+			continue
+		}
+		loc := b.Locator
+		loc.Mapping = "exact"
+		out = append(out, types.SourceBlock{Start: newStart, End: newEnd, Locator: loc})
+		floor = newEnd
 	}
-	return aligned
+	return out
 }
 
 // splitLines returns each line's comparison key (without its line break or a

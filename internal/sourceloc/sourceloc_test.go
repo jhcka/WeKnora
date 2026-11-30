@@ -180,6 +180,132 @@ func TestRemapBlocksPreservesOwnedImagesAndExcludesUnownedImages(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("synthetic_unowned_same_line_images_stay_unknown", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			oldText string
+			newText string
+			blocks  []types.SourceBlock
+		}{
+			{
+				name:    "same_line_trailing_empty_alt_markdown",
+				oldText: "Body text ![](images/after.png)",
+				newText: "Body text ![](resource://1/after.png)",
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("Body text ")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2, Mapping: "exact"}},
+				},
+			},
+			{
+				name:    "same_line_trailing_alt_markdown",
+				oldText: "Body text ![fig](images/after.png)",
+				newText: "Body text ![fig](resource://1/after.png)",
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("Body text ")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2, Mapping: "exact"}},
+				},
+			},
+			{
+				name:    "same_line_trailing_html_img",
+				oldText: `Body text <img src="images/after.png">`,
+				newText: `Body text <img src="resource://1/after.png">`,
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("Body text ")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2, Mapping: "exact"}},
+				},
+			},
+			{
+				name:    "same_line_leading_markdown",
+				oldText: "![](images/before.png) Body text",
+				newText: "![](resource://1/before.png) Body text",
+				blocks: []types.SourceBlock{
+					{Start: len([]rune("![](images/before.png) ")), End: len([]rune("![](images/before.png) Body text")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2, Mapping: "exact"}},
+				},
+			},
+			{
+				name:    "same_line_leading_html_img",
+				oldText: `<img src="images/before.png"> Body text`,
+				newText: `<img src="resource://1/before.png"> Body text`,
+				blocks: []types.SourceBlock{
+					{Start: len([]rune(`<img src="images/before.png"> `)), End: len([]rune(`<img src="images/before.png"> Body text`)), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2, Mapping: "exact"}},
+				},
+			},
+			{
+				name:    "same_line_trailing_markdown_when_other_text_changed",
+				oldText: "Intro OLD\n\nBody text ![](images/after.png)",
+				newText: "Intro NEW\n\nBody text ![](resource://1/after.png)",
+				blocks: []types.SourceBlock{
+					{Start: len([]rune("Intro OLD\n\n")), End: len([]rune("Intro OLD\n\nBody text ")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2, Mapping: "exact"}},
+				},
+			},
+			{
+				name:    "same_line_trailing_html_img_when_other_text_changed",
+				oldText: "Intro OLD\n\nBody text <img src=\"images/after.png\">",
+				newText: "Intro NEW\n\nBody text <img src=\"resource://1/after.png\">",
+				blocks: []types.SourceBlock{
+					{Start: len([]rune("Intro OLD\n\n")), End: len([]rune("Intro OLD\n\nBody text ")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2, Mapping: "exact"}},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				remapped := RemapBlocks(tc.blocks, tc.oldText, tc.newText)
+				idx := NewIndex(tc.newText, remapped)
+				require.NotNil(t, idx)
+				at := strings.Index(tc.newText, "resource://")
+				require.GreaterOrEqual(t, at, 0)
+				assert.Empty(t, idx.LocatorsAt(utf8.RuneCountInString(tc.newText[:at])))
+				bodyAt := strings.Index(tc.newText, "Body text")
+				require.GreaterOrEqual(t, bodyAt, 0)
+				bodyLocs := idx.LocatorsAt(utf8.RuneCountInString(tc.newText[:bodyAt]))
+				require.Len(t, bodyLocs, 1)
+				assert.Equal(t, 2, bodyLocs[0].Block)
+			})
+		}
+	})
+
+	t.Run("synthetic_owned_image_restoration_must_not_claim_inserted_text", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			oldText string
+			newText string
+		}{
+			{
+				name:    "inserted_text_before_owned_trailing_image",
+				oldText: "Alpha\n\n![](images/a.png)",
+				newText: "Alpha\n\nUNRELATED\n\n![](resource://1/a.png)",
+			},
+			{
+				name:    "inserted_text_after_owned_leading_image",
+				oldText: "![](images/a.png)\n\nAlpha",
+				newText: "![](resource://1/a.png)\n\nUNRELATED\n\nAlpha",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				blocks := []types.SourceBlock{
+					{Start: 0, End: len([]rune(tc.oldText)), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 1, Mapping: "exact"}},
+				}
+				remapped := RemapBlocks(blocks, tc.oldText, tc.newText)
+				idx := NewIndex(tc.newText, remapped)
+				require.NotNil(t, idx)
+
+				unrelatedAt := strings.Index(tc.newText, "UNRELATED")
+				require.GreaterOrEqual(t, unrelatedAt, 0)
+				assert.Empty(t, idx.LocatorsAt(utf8.RuneCountInString(tc.newText[:unrelatedAt])),
+					"inserted visible text must never inherit original exact evidence")
+
+				imgAt := strings.Index(tc.newText, "resource://")
+				require.GreaterOrEqual(t, imgAt, 0)
+				assert.Empty(t, idx.LocatorsAt(utf8.RuneCountInString(tc.newText[:imgAt])),
+					"image across an unknown inserted text gap must remain conservatively unknown")
+
+				alphaAt := strings.Index(tc.newText, "Alpha")
+				require.GreaterOrEqual(t, alphaAt, 0)
+				alphaLocs := idx.LocatorsAt(utf8.RuneCountInString(tc.newText[:alphaAt]))
+				require.Len(t, alphaLocs, 1)
+				assert.Equal(t, 1, alphaLocs[0].Block)
+			})
+		}
+	})
 }
 
 func TestAlignPlacesUnitsInOrder(t *testing.T) {
