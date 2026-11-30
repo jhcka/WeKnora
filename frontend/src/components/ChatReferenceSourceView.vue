@@ -70,7 +70,7 @@ import DocumentPreview from '@/components/document-preview.vue'
 import ArtifactFileIcon from '@/views/chat/components/ArtifactFileIcon.vue'
 import { getChunkByIdOnly, getKnowledgeDetails } from '@/api/knowledge-base/index'
 import { useChatResourcesStore } from '@/stores/chatResources'
-import { isKnownPreviewableFile } from '@/utils/filePreview'
+import { isKnownPreviewableExt, isWordOrPptOfficeSource, resolveSourcePreviewExt } from '@/utils/filePreview'
 import type { ReferenceSourceTarget } from '@/utils/referenceSources'
 import {
   locatorPages,
@@ -103,7 +103,7 @@ const chatResources = useChatResourcesStore()
 const kbName = ref('')
 
 type Mode = 'loading' | 'file' | 'web' | 'none'
-type Status = 'idle' | 'locating' | 'found' | 'page' | 'block' | 'ambiguous' | 'stale' | 'missing' | 'partial'
+type Status = 'idle' | 'locating' | 'found' | 'page' | 'block' | 'ambiguous' | 'stale' | 'missing' | 'partial' | 'unsupported' | 'generic-unsupported'
 
 const mode = ref<Mode>('loading')
 const toolbarSlot = ref<HTMLElement | null>(null)
@@ -156,6 +156,10 @@ const statusText = computed(() => {
       return t('chat.referenceSourceFoundPage', { page: locatedPage.value })
     case 'missing':
       return t('chat.referenceSourceNotFound')
+    case 'unsupported':
+      return t('preview.legacyOfficeStatus')
+    case 'generic-unsupported':
+      return t('preview.unsupported')
     default:
       return ''
   }
@@ -290,7 +294,14 @@ function resolveMode(): Mode {
   const type = (meta.knowledgeType || meta.fileType || '').toLowerCase()
   if (type === 'faq' || props.target.chunkType === 'faq') return 'none'
   if (isManual.value) return 'file'
-  if (meta.fileName && isKnownPreviewableFile(meta.fileName, meta.fileType)) return 'file'
+  const effectiveExt = resolveSourcePreviewExt(meta.fileName, meta.fileType)
+  if (
+    (meta.fileName || meta.fileType) &&
+    (isKnownPreviewableExt(effectiveExt) ||
+      isWordOrPptOfficeSource(meta.fileName, meta.fileType))
+  ) {
+    return 'file'
+  }
   if (isWebUrl(meta.knowledgeSource)) return 'web'
   return 'none'
 }
@@ -340,6 +351,8 @@ function onLocated(result: { found: boolean; precise: boolean; page?: number; gr
   locatedPage.value = result.page || locatorPages(locate.value?.locators || [])[0] || 0
   if (result.reason === 'ambiguous') status.value = 'ambiguous'
   else if (result.reason === 'partial' && result.found) status.value = 'partial'
+  else if (result.reason === 'legacy-office-unsupported') status.value = 'unsupported'
+  else if (result.reason === 'unsupported') status.value = 'generic-unsupported'
   else if (result.reason) status.value = 'missing'
   else if (!result.found) status.value = 'missing'
   else if (result.granularity === 'block') status.value = 'block'

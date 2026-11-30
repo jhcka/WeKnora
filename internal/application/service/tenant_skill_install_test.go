@@ -292,10 +292,44 @@ func TestCleanImageScratchCommandShape(t *testing.T) {
 	// Only /root caches: DefaultSandboxExecUser is root now, so there is no
 	// second "user" account cache under /home to guard.
 
+	// Verify host `sh -n -c` is genuinely syntax-only before handing it the
+	// destructive scratch cleanup script.
+	requireSyntaxOnlyShell(t)
+
 	// And it must parse: the command is one opaque string to the sandbox, so a
 	// quoting mistake would only surface as a runtime failure there.
-	require.NoError(t, exec.Command("sh", "-n", "-c", cmd).Run(),
-		"the emitted command must parse under /bin/sh")
+	syntaxCtx, cancel := context.WithTimeout(context.Background(), syntaxOnlyProbeTimeout)
+	defer cancel()
+	syntaxCmd := exec.CommandContext(syntaxCtx, "sh", "-n", "-c", cmd)
+	syntaxCmd.WaitDelay = 500 * time.Millisecond
+	out, err := syntaxCmd.CombinedOutput()
+	require.NoError(t, err, "the emitted command must parse under /bin/sh: %s", string(out))
+}
+
+const (
+	syntaxOnlyProbeTimeout = 2 * time.Second
+	syntaxOnlyProbeScript  = "printf WEKNORA_SYNTAX_ONLY_SENTINEL"
+)
+
+// requireSyntaxOnlyShell verifies that host `sh -n -c` parses without
+// executing before passing any destructive cleanup script to it.
+func requireSyntaxOnlyShell(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), syntaxOnlyProbeTimeout)
+	defer cancel()
+
+	probe := exec.CommandContext(ctx, "sh", "-n", "-c", syntaxOnlyProbeScript)
+	probe.WaitDelay = 500 * time.Millisecond
+	out, err := probe.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Skipf("host sh -n -c syntax-only probe timed out (%v); skipping destructive script syntax check", ctx.Err())
+	}
+	if err != nil {
+		t.Skipf("host sh -n -c syntax-only probe failed (%v, output=%q); skipping destructive script syntax check", err, string(out))
+	}
+	if len(out) != 0 {
+		t.Skipf("host sh -n -c is not syntax-only (probe emitted %q); skipping destructive script syntax check", string(out))
+	}
 }
 
 // The workspace half of the cleanup keeps its old failure semantics across the

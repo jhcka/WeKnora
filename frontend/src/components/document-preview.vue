@@ -1,7 +1,7 @@
 // @ts-nocheck
 <script setup lang="ts">
 import { indexEmbeddedSourceImages } from '@/utils/sourceImage';
-import { ref, shallowRef, watch, onMounted, onUnmounted, onErrorCaptured, nextTick, defineAsyncComponent } from 'vue';
+import { computed, ref, shallowRef, watch, onMounted, onUnmounted, onErrorCaptured, nextTick, defineAsyncComponent } from 'vue';
 import { getKnowledgeDetails, listKnowledgeFiles, previewKnowledgeFile } from '@/api/knowledge-base/index';
 import { previewTemporaryAttachment } from '@/api/chat/temporary-attachments';
 import { downloadArtifact } from '@/api/chat';
@@ -24,11 +24,14 @@ import MermaidFilePreview from './mermaid-file/MermaidFilePreview.vue';
 import { renderMermaidImages } from './mermaid-file/renderImages';
 import {
   FILE_PREVIEW_SNIFF_BYTES,
+  OLE2_SIGNATURE_BYTES,
   getHighlightLang as resolveHighlightLang,
   getPreviewMimeType,
+  hasOle2Signature,
+  isWordOrPptOfficeSource,
   prettyPrintJson,
-  resolveFilePreviewExt,
   resolvePreviewKind,
+  resolveSourcePreviewExt,
   shouldPrettyPrintJson,
   sniffPreview,
   isValidUTF8,
@@ -96,6 +99,7 @@ onErrorCaptured((err) => {
   return false;
 });
 const previewType = ref<FilePreviewKind>('unsupported');
+const unsupportedReason = ref<'' | 'legacy-office'>('');
 const blobUrl = ref('');
 const textContent = ref('');
 const highlightedCode = ref('');
@@ -122,6 +126,8 @@ const docxContainer = ref<HTMLElement | null>(null);
 const imageNaturalWidth = ref(0);
 const imageNaturalHeight = ref(0);
 let loadedForId = '';
+let loadGeneration = 0;
+let loadedSourceBlob: Blob | undefined;
 let markdownImageGeneration = 0;
 let markdownImageUrls: string[] = [];
 
@@ -508,47 +514,110 @@ function mermaidFallback(source: string) {
   renderTextContent(source, 'mmd');
 }
 
+const legacyOfficeCitation = computed(() => {
+  if (previewType.value !== 'unsupported' || unsupportedReason.value !== 'legacy-office') return null;
+  const req = props.locate;
+  if (!req || req.unavailable) return null;
+  const positions: string[] = [];
+  const seenPositions = new Set<string>();
+  const locatorQuotes: string[] = [];
+  const seenQuotes = new Set<string>();
+  for (const loc of Array.isArray(req.locators) ? req.locators : []) {
+    if (!loc) continue;
+    let label = '';
+    if (loc.type === 'docx' && Number.isSafeInteger(loc.block) && (loc.block as number) > 0) {
+      label = t('preview.legacyOfficeBlock', { block: loc.block });
+    } else if (loc.type === 'slide' && Number.isSafeInteger(loc.slide) && (loc.slide as number) > 0) {
+      label = t('preview.legacyOfficeSlide', { slide: loc.slide });
+    }
+    if (label && !seenPositions.has(label)) {
+      seenPositions.add(label);
+      positions.push(label);
+    }
+    const q = typeof loc.quote === 'string' ? loc.quote.trim() : '';
+    if (q && !seenQuotes.has(q)) {
+      seenQuotes.add(q);
+      locatorQuotes.push(q);
+    }
+  }
+  const fallbackQuote =
+    (Array.isArray(req.quotes) ? req.quotes.map((q) => String(q || '').trim()).find(Boolean) : '') ||
+    String(req.scope || '').trim();
+  const quote = locatorQuotes.join('\n') || fallbackQuote;
+  if (!positions.length && !quote) return null;
+  return { positions, quote };
+});
+
 async function loadPreview() {
   const sourceKey = getPreviewSourceKey();
   if (!sourceKey) return;
   const sourceBlob = props.sourceBlob;
-  if (loadedForId === sourceKey && (!loadedMermaidBlob || loadedMermaidBlob === sourceBlob)) return;
+  if (
+    loadedForId === sourceKey &&
+    (!sourceBlob || loadedSourceBlob === sourceBlob) &&
+    (!loadedMermaidBlob || loadedMermaidBlob === sourceBlob)
+  ) {
+    return;
+  }
 
   cleanup();
+  const generation = ++loadGeneration;
   loading.value = true;
   error.value = '';
   htmlViewMode.value = allowsHtmlScriptPreview() ? 'render' : 'source';
 
-  let ft = resolveFilePreviewExt(props.fileName, props.fileType);
+  let ft = resolveSourcePreviewExt(props.fileName, props.fileType);
   previewType.value = resolvePreviewKind(ft);
 
   try {
     const rawBlob = await fetchPreviewBlob();
+    if (generation !== loadGeneration) return;
     let kind = resolvePreviewKind(ft);
+    const wordOrPptSource = isWordOrPptOfficeSource(props.fileName, props.fileType);
     if (kind === 'unsupported') {
       const sample = new Uint8Array(await rawBlob.slice(0, FILE_PREVIEW_SNIFF_BYTES).arrayBuffer());
-      const sniffed = sniffPreview(sample);
-      kind = sniffed.kind;
-      if (sniffed.ext) ft = sniffed.ext;
+      if (generation !== loadGeneration) return;
+      if (wordOrPptSource && hasOle2Signature(sample)) {
+        kind = 'unsupported';
+        unsupportedReason.value = 'legacy-office';
+      } else {
+        const sniffed = sniffPreview(sample);
+        kind = sniffed.kind;
+        if (sniffed.ext) ft = sniffed.ext;
+      }
+    } else if (kind === 'docx' || kind === 'pptx' || wordOrPptSource) {
+      const header = new Uint8Array(await rawBlob.slice(0, OLE2_SIGNATURE_BYTES).arrayBuffer());
+      if (generation !== loadGeneration) return;
+      if (hasOle2Signature(header)) {
+        kind = 'unsupported';
+        unsupportedReason.value = 'legacy-office';
+      }
     }
     previewType.value = kind;
 
     if (kind === 'unsupported') {
+      loadedForId = sourceKey;
+      loadedSourceBlob = sourceBlob;
       loading.value = false;
+      scheduleLocate();
       return;
     }
 
     const blob = ensureBlobType(rawBlob, ft);
     loadedForId = sourceKey;
+    loadedSourceBlob = sourceBlob;
 
     loading.value = false;
     await nextTick();
+    if (generation !== loadGeneration) return;
 
     previewExt = ft;
     switch (kind) {
       case 'pdf': {
         if (props.sourceMode) {
-          pdfData.value = await blob.arrayBuffer();
+          const data = await blob.arrayBuffer();
+          if (generation !== loadGeneration) return;
+          pdfData.value = data;
         } else {
           blobUrl.value = URL.createObjectURL(blob);
         }
@@ -562,6 +631,10 @@ async function loadPreview() {
       }
       case 'epub': {
         const rendered = await renderEpubPreview(await blob.arrayBuffer());
+        if (generation !== loadGeneration) {
+          for (const url of rendered.objectUrls) URL.revokeObjectURL(url);
+          return;
+        }
         epubObjectUrls = rendered.objectUrls;
         epubHtml.value = sanitizeHTML(rendered.html);
         break;
@@ -569,41 +642,49 @@ async function loadPreview() {
       case 'html': {
         if (allowsHtmlScriptPreview()) {
           const previewHtml = buildHtmlPreview(await blob.text());
+          if (generation !== loadGeneration) return;
           blobUrl.value = URL.createObjectURL(new Blob([previewHtml], { type: 'text/html;charset=utf-8' }));
         }
         await renderText(blob, ft || 'html');
+        if (generation !== loadGeneration) return;
         break;
       }
       case 'docx': {
         await renderDocx(blob);
+        if (generation !== loadGeneration) return;
         break;
       }
       case 'excel': {
         await renderExcel(blob, ft);
+        if (generation !== loadGeneration) return;
         break;
       }
       case 'text': {
         await renderText(blob, ft);
+        if (generation !== loadGeneration) return;
         break;
       }
       case 'markdown': {
         await renderMarkdown(blob);
+        if (generation !== loadGeneration) return;
         // Markdown 里的 resource:// 等受保护图片需要带鉴权换 blob（无 override
         // 时走应用默认鉴权面：登录态 /files 代理）。已换过的元素幂等跳过。
         await nextTick();
+        if (generation !== loadGeneration) return;
         await hydrateProtectedFileImages(previewContent.value);
+        if (generation !== loadGeneration) return;
         break;
       }
       case 'pptx': {
         const prepared = await preparePptxPreview(await blob.arrayBuffer());
-        if (getPreviewSourceKey() !== sourceKey || !props.active) return;
+        if (generation !== loadGeneration || getPreviewSourceKey() !== sourceKey || !props.active) return;
         pptxSlideCount = prepared.slideCount;
         pptxData.value = prepared.data;
         break;
       }
       case 'mermaid': {
         const source = await blob.text();
-        if (getPreviewSourceKey() === sourceKey && props.sourceBlob === sourceBlob && props.active) {
+        if (generation === loadGeneration && getPreviewSourceKey() === sourceKey && props.sourceBlob === sourceBlob && props.active) {
           loadedMermaidBlob = sourceBlob;
           mermaidSource.value = source;
         }
@@ -613,26 +694,32 @@ async function loadPreview() {
     // PPTX renders asynchronously and locates from its rendered event.
     if (kind !== 'pptx') scheduleLocate();
   } catch (err: any) {
+    if (generation !== loadGeneration) return;
     console.error('Document preview failed:', err);
     error.value = err?.message || t('preview.loadFailed');
   } finally {
-    loading.value = false;
+    if (generation === loadGeneration) {
+      loading.value = false;
+    }
   }
 }
 
 function cleanup() {
+  loadGeneration += 1;
   markdownImageGeneration += 1;
   revokeMarkdownImageUrls();
   if (blobUrl.value) {
     URL.revokeObjectURL(blobUrl.value);
     blobUrl.value = '';
   }
+  unsupportedReason.value = '';
   textContent.value = '';
   highlightedCode.value = '';
   markdownHtml.value = '';
   excelHtml.value = '';
   mermaidSource.value = null;
   loadedMermaidBlob = undefined;
+  loadedSourceBlob = undefined;
   htmlViewMode.value = 'render';
   pptxData.value = null;
   pdfData.value = null;
@@ -1004,6 +1091,11 @@ function applyLocate() {
       case 'markdown': result = locateMarkdown(request); break;
       case 'image': result = locateImage(request); break;
       case 'audio': result = locateAudio(request); break;
+      case 'unsupported':
+        result = unsupportedReason.value === 'legacy-office'
+          ? { found: false, precise: false, reason: 'legacy-office-unsupported' }
+          : { ...NOT_FOUND, reason: 'unsupported' };
+        break;
     }
   } catch (err) {
     console.warn('Locating the citation failed:', err);
@@ -1068,10 +1160,30 @@ onUnmounted(() => {
     </div>
 
     <!-- Unsupported -->
-    <div v-else-if="previewType === 'unsupported'" class="preview-unsupported">
-      <t-icon name="file-unknown" size="48px" />
-      <p>{{ $t('preview.unsupported') }}</p>
-      <p class="unsupported-hint">{{ $t('preview.unsupportedHint') }}</p>
+    <div v-else-if="previewType === 'unsupported'" class="preview-unsupported" :class="{ 'preview-unsupported--legacy-office': unsupportedReason === 'legacy-office' }">
+      <template v-if="unsupportedReason === 'legacy-office'">
+        <t-icon name="file-unknown" size="48px" />
+        <p class="legacy-office-title">{{ $t('preview.legacyOfficeUnsupported') }}</p>
+        <p class="unsupported-hint">{{ $t('preview.legacyOfficeDownloadHint') }}</p>
+        <div v-if="locate?.unavailable" class="legacy-office-citation is-stale">
+          <p class="legacy-office-stale">{{ $t('preview.legacyOfficeStale') }}</p>
+        </div>
+        <div v-else-if="legacyOfficeCitation" class="legacy-office-citation">
+          <div v-if="legacyOfficeCitation.positions.length" class="legacy-office-positions">
+            <span v-for="(pos, idx) in legacyOfficeCitation.positions" :key="idx" class="legacy-office-position">
+              {{ pos }}
+            </span>
+          </div>
+          <blockquote v-if="legacyOfficeCitation.quote" class="legacy-office-quote">
+            {{ legacyOfficeCitation.quote }}
+          </blockquote>
+        </div>
+      </template>
+      <template v-else>
+        <t-icon name="file-unknown" size="48px" />
+        <p>{{ $t('preview.unsupported') }}</p>
+        <p class="unsupported-hint">{{ $t('preview.unsupportedHint') }}</p>
+      </template>
     </div>
 
     <!-- PDF -->
@@ -1406,6 +1518,56 @@ onUnmounted(() => {
   color: @text-disabled;
   p { margin: 0; font-size: var(--app-text-base); color: @text-secondary; }
   .unsupported-hint { font-size: var(--app-text-sm); color: @text-tertiary; }
+  &--legacy-office {
+    justify-content: flex-start;
+    padding: 32px 20px;
+    text-align: center;
+    overflow: auto;
+  }
+  .legacy-office-title {
+    color: @text-primary;
+    font-weight: 500;
+  }
+  .legacy-office-citation {
+    width: 100%;
+    max-width: 560px;
+    margin-top: 8px;
+    padding: 12px 14px;
+    border: 1px solid @border-color;
+    border-radius: @border-radius;
+    background: @bg-muted;
+    text-align: left;
+  }
+  .legacy-office-positions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  .legacy-office-position {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: var(--app-radius-xs);
+    background: var(--app-source-highlight-soft-bg);
+    color: @text-primary;
+    font-size: var(--app-text-sm);
+  }
+  .legacy-office-quote {
+    margin: 0;
+    padding: 8px 12px;
+    border-left: 2px solid var(--app-source-highlight-border);
+    background: @bg-white;
+    color: @text-primary;
+    font-size: var(--app-text-md);
+    line-height: 1.6;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .legacy-office-stale {
+    color: var(--td-warning-color);
+    font-size: var(--app-text-sm);
+  }
 }
 
 // ── PDF ──

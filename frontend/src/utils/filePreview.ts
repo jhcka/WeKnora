@@ -233,6 +233,64 @@ const DEFAULT_EXT_BY_KIND: Record<FilePreviewKind, string> = {
 }
 
 const SNIFF_BYTES = 16384
+const OLE2_SIGNATURE = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1] as const
+export const OLE2_SIGNATURE_BYTES = OLE2_SIGNATURE.length
+const LEGACY_OFFICE_EXTS = new Set(['doc', 'ppt'])
+const WORD_OR_PPT_OFFICE_EXTS = new Set(['doc', 'docx', 'ppt', 'pptx'])
+const EXT_BY_MIME: Record<string, string> = {}
+for (const [ext, mime] of Object.entries(MIME_BY_EXT)) {
+  if (!EXT_BY_MIME[mime]) EXT_BY_MIME[mime] = ext
+}
+
+/** True when `bytes` begins with the 8-byte OLE2 Compound File Binary signature. */
+export function hasOle2Signature(bytes: Uint8Array): boolean {
+  if (!bytes || bytes.length < OLE2_SIGNATURE.length) return false
+  for (let i = 0; i < OLE2_SIGNATURE.length; i++) {
+    if (bytes[i] !== OLE2_SIGNATURE[i]) return false
+  }
+  return true
+}
+
+export function isLegacyOfficeExt(ext: string): boolean {
+  return LEGACY_OFFICE_EXTS.has(String(ext || '').trim().replace(/^\./, '').toLowerCase())
+}
+
+export function isWordOrPptOfficeExt(ext: string): boolean {
+  return WORD_OR_PPT_OFFICE_EXTS.has(String(ext || '').trim().replace(/^\./, '').toLowerCase())
+}
+
+/**
+ * Resolve preview extension giving precedence to any recognized specific
+ * `fileType` (extension or specific MIME), falling back to `fileName` only
+ * when `fileType` is absent, generic (e.g. `application/octet-stream`), or unknown.
+ */
+export function resolveSourcePreviewExt(fileName?: string, fileType?: string): string {
+  const rawType = String(fileType || '')
+    .trim()
+    .split(';')[0]!
+    .trim()
+    .replace(/^\./, '')
+    .toLowerCase()
+  if (rawType) {
+    const mimeExt = EXT_BY_MIME[rawType]
+    if (mimeExt) return mimeExt
+    if (isKnownPreviewableExt(rawType) || isLegacyOfficeExt(rawType)) return rawType
+  }
+  return resolveFilePreviewExt(fileName)
+}
+
+/** True for Word/PowerPoint family sources (`doc`/`docx`/`ppt`/`pptx`), never overriding specific non-Word/PPT types. */
+export function isWordOrPptOfficeSource(fileName?: string, fileType?: string): boolean {
+  return isWordOrPptOfficeExt(resolveSourcePreviewExt(fileName, fileType))
+}
+
+/**
+ * True when a file resolves to legacy `.doc` or `.ppt` so citation panels can
+ * mount the byte-inspecting readonly fallback instead of rejecting it before preview.
+ */
+export function isLegacyOfficeFallbackFile(fileName?: string, fileType?: string): boolean {
+  return isLegacyOfficeExt(resolveSourcePreviewExt(fileName, fileType))
+}
 
 /** Strip a leading dot and lowercase. Prefers an explicit type over the filename suffix. */
 export function resolveFilePreviewExt(fileName?: string, fileType?: string): string {

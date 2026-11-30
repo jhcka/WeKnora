@@ -7,14 +7,32 @@ This module provides two chain-of-responsibility pattern implementations for doc
 """
 
 import logging
-from typing import Dict, List, Tuple, Type
+from typing import Callable, Dict, List, Tuple, Type
 
 from docreader.models.document import Document
 from docreader.parser.base_parser import BaseParser
+from docreader.parser.office_content_guard import OfficeContentGuardError
 from docreader.utils import endecode
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+
+
+def _source_blocks_fit_content(source_blocks, content: str) -> bool:
+    if not source_blocks:
+        return False
+    for block in source_blocks:
+        try:
+            start, end = block["start"], block["end"]
+        except (KeyError, TypeError):
+            return False
+        if (
+            not isinstance(start, int)
+            or not isinstance(end, int)
+            or not 0 <= start < end <= len(content)
+        ):
+            return False
+    return True
 
 
 class FirstParser(BaseParser):
@@ -59,6 +77,8 @@ class FirstParser(BaseParser):
             logger.info(f"FirstParser: using parser {p.__class__.__name__}")
             try:
                 document = p.parse_into_text(content)
+            except OfficeContentGuardError:
+                raise
             except Exception:
                 logger.exception(
                     "FirstParser: parser %s raised exception; trying next parser",
@@ -132,22 +152,55 @@ class PipelineParser(BaseParser):
             Document: Final document after processing through all parsers,
                      with accumulated images from all stages
         """
+        return self._run_pipeline(content)
+
+    def _run_pipeline(
+        self,
+        content: bytes,
+        *,
+        on_stage: Callable[[BaseParser, Document], None] | None = None,
+        finalize: Callable[[Document], Document] | None = None,
+    ) -> Document:
+        """Run the shared stage loop with optional call-local hooks.
+
+        Hooks let specialized pipelines observe intermediate results or align
+        final output without duplicating stage execution and accumulation.
+        """
         # Accumulate images and metadata from all parsers
         images: Dict[str, str] = {}
         metadata: Dict = {}
         document = Document()
+        previous_document = None
         for p in self._parsers:
             logger.info(f"PipelineParser: using parser {p.__class__.__name__}")
             # Parse content with current parser
-            document = p.parse_into_text(content)
+            next_document = p.parse_into_text(content)
+            if on_stage is not None:
+                on_stage(p, next_document)
+            if (
+                previous_document is not None
+                and previous_document.source_blocks
+                and not next_document.source_blocks
+            ):
+                if (
+                    next_document.content == previous_document.content
+                    and _source_blocks_fit_content(
+                        previous_document.source_blocks, next_document.content
+                    )
+                ):
+                    next_document.source_blocks = list(previous_document.source_blocks)
+            document = next_document
             # Convert document content back to bytes for next parser
             content = endecode.encode_bytes(document.content)
             # Accumulate images and metadata from this parser
             images.update(document.images)
             metadata.update(document.metadata)
+            previous_document = document
         # Merge all accumulated images and metadata into final document
         document.images.update(images)
         document.metadata.update(metadata)
+        if finalize is not None:
+            document = finalize(document)
         return document
 
     @classmethod

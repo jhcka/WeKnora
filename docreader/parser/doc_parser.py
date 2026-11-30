@@ -12,6 +12,11 @@ from docreader.config import CONFIG
 from docreader.models.document import Document
 from docreader.parser.docx2_parser import Docx2Parser
 from docreader.parser.docx_merge import fill_vertical_merged_cells_docx
+from docreader.parser.office_content_guard import (
+    OfficeContentGuardError,
+    ensure_supported_docx_body,
+)
+from docreader.parser.office_locator import office_source_blocks
 from docreader.utils.process_group import (
     ProcessCleanupError,
     ProcessShutdownError,
@@ -174,6 +179,8 @@ class DocParser(Docx2Parser):
                 except Exception as e:
                     if has_cleanup_error(e):
                         raise
+                    if isinstance(e, OfficeContentGuardError):
+                        raise
                     logger.warning(f"Failed to parse DOC with {handle.__name__} {e}")
 
             return Document(content="")
@@ -185,12 +192,31 @@ class DocParser(Docx2Parser):
         if not docx_content:
             raise RuntimeError("Failed to convert DOC to DOCX")
 
+        ensure_supported_docx_body(docx_content)
         # The child parsers retain the DOC type, so their DOCX-only merge
         # preprocessing does not run for these converted bytes.
         docx_content = fill_vertical_merged_cells_docx(docx_content)
         logger.info("Successfully converted DOC to DOCX, using DocxParser")
         # Use existing DocxParser to parse the converted docx
-        document = super(Docx2Parser, self).parse_into_text(docx_content)
+        changed_types = []
+
+        def use_docx_type(parser):
+            changed_types.append((parser, parser.file_type))
+            parser.file_type = "docx"
+            for child in getattr(parser, "_parsers", ()):
+                use_docx_type(child)
+
+        for parser in self._parsers:
+            use_docx_type(parser)
+        try:
+            document = super(Docx2Parser, self).parse_into_text(docx_content)
+        finally:
+            for parser, file_type in reversed(changed_types):
+                parser.file_type = file_type
+        if not document.source_blocks:
+            document.source_blocks = office_source_blocks(
+                docx_content, "docx", document.content
+            )
         logger.info(f"Extracted {len(document.content)} characters using DocxParser")
         return document
 

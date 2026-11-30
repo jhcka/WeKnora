@@ -1,6 +1,7 @@
 import io
 import logging
 import time
+import zipfile
 
 from markitdown import MarkItDown
 
@@ -12,6 +13,8 @@ from docreader.parser.concurrency import parser_worker_limit
 from docreader.parser.csv_converter import EscapedCSVConverter
 from docreader.parser.docx_merge import fill_vertical_merged_cells_docx
 from docreader.parser.markdown_parser import MarkdownParser
+from docreader.parser.office_content_guard import ensure_supported_docx_body
+from docreader.parser.office_locator import office_source_blocks
 from docreader.parser.ppt_convert import normalize_ppt_bytes
 from docreader.parser.pptx_converter import EscapedPptxConverter
 from docreader.parser.pptx_media import (
@@ -22,8 +25,10 @@ from docreader.parser.xlsx_repair import (
     sanitize_xlsx_styles,
     strip_unreadable_ranges_xlsx,
 )
+from docreader.utils.tempfile import TempFileContext
 
 logger = logging.getLogger(__name__)
+_OLE_COMPOUND_FILE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 
 
 class StdMarkitdownParser(BaseParser):
@@ -45,6 +50,18 @@ class StdMarkitdownParser(BaseParser):
             self.markitdown.register_converter(EscapedPptxConverter())
 
     def parse_into_text(self, content: bytes) -> Document:
+        document, office_bytes, office_type = self._parse_into_text_with_sources(
+            content
+        )
+        if office_bytes is not None and office_type is not None:
+            # The pipeline immediately consumes this private, one-call carrier;
+            # it is not a model field and cannot enter metadata or the wire form.
+            object.__setattr__(document, "_office_source", (office_bytes, office_type))
+        return document
+
+    def _parse_into_text_with_sources(
+        self, content: bytes
+    ) -> tuple[Document, bytes | None, str | None]:
         """
         Parses content using MarkItDown.
         Uses self.file_type (inherited from BaseParser) to hint the stream format.
@@ -52,6 +69,8 @@ class StdMarkitdownParser(BaseParser):
         ext = self.file_type
         ft = (ext or "").lstrip(".").lower()
         pptx_bytes: bytes | None = None
+        office_bytes: bytes | None = None
+        office_type: str | None = None
         preprocess_started = time.monotonic()
         xlsx = ft in ("xlsx", "xlsm")
         if ft in ("ppt", "pptx"):
@@ -59,7 +78,30 @@ class StdMarkitdownParser(BaseParser):
             pptx_bytes = content
             ft = "pptx"
         elif ft == "docx":
+            try:
+                ensure_supported_docx_body(content)
+            except zipfile.BadZipFile:
+                if zipfile.is_zipfile(io.BytesIO(content)):
+                    raise
             content = fill_vertical_merged_cells_docx(content)
+            office_bytes = content
+            office_type = "docx"
+        elif ft == "doc" and content.startswith(_OLE_COMPOUND_FILE_MAGIC):
+            # Reuse the established LibreOffice converter, then keep this
+            # request's OOXML only in local variables through final alignment.
+            from docreader.parser.doc_parser import DocParser
+
+            converter = DocParser(file_name=self.file_name, file_type="doc")
+            with TempFileContext(content, ".doc") as temp_file_path:
+                content = converter._try_convert_doc_to_docx(temp_file_path)
+            if not content:
+                raise RuntimeError("Failed to convert DOC to DOCX for MarkItDown")
+            ensure_supported_docx_body(content)
+            content = fill_vertical_merged_cells_docx(content)
+            office_bytes = content
+            office_type = "docx"
+            ft = "docx"
+            ext = ".docx"
         elif xlsx:
             # MarkItDown reads spreadsheets through pandas/openpyxl, so the
             # ranges openpyxl cannot parse (#3599) and the non-conforming
@@ -144,7 +186,11 @@ class StdMarkitdownParser(BaseParser):
         images: dict[str, str] = {}
         if pptx_bytes is not None and markdown_needs_pptx_media_attach(text):
             text, images = attach_pptx_media_to_markdown(text, pptx_bytes)
-        return Document(content=text, images=images)
+        return (
+            Document(content=text, images=images),
+            office_bytes or pptx_bytes,
+            office_type or ("pptx" if pptx_bytes is not None else None),
+        )
 
     def _convert_markitdown(
         self, content: bytes, ext: str | None, *, keep_data_uris: bool
@@ -163,3 +209,28 @@ class StdMarkitdownParser(BaseParser):
 
 class MarkitdownParser(PipelineParser):
     _parser_cls = (StdMarkitdownParser, MarkdownParser)
+
+    def parse_into_text(self, content: bytes) -> Document:
+        """Run MarkItDown and Markdown as a pipeline, then align against final text."""
+        office_source: tuple[bytes, str] | None = None
+
+        def capture_office_source(parser: BaseParser, document: Document) -> None:
+            nonlocal office_source
+            if isinstance(parser, StdMarkitdownParser):
+                office_source = getattr(document, "_office_source", None)
+                if hasattr(document, "_office_source"):
+                    delattr(document, "_office_source")
+
+        def align_office_source(document: Document) -> Document:
+            if office_source is not None:
+                office_bytes, office_type = office_source
+                document.source_blocks = office_source_blocks(
+                    office_bytes, office_type, document.content
+                )
+            return document
+
+        return self._run_pipeline(
+            content,
+            on_stage=capture_office_source,
+            finalize=align_office_source,
+        )

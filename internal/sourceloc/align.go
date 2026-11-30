@@ -91,27 +91,101 @@ func Align(markdown string, units []Unit) []types.SourceBlock {
 		}
 		start := lineLeadStart(runes, norm.pos[at], floor)
 		end := norm.end[endByte-1]
-		// Include trailing markup/URLs on the matched line and blank lines,
-		// but stop before the next visible text's line. This also preserves
-		// an image's destination without swallowing another paragraph.
-		if endByte == len(norm.text) {
-			end = len(runes)
-		} else {
-			next := norm.pos[endByte]
-			lead := next
-			for lead > 0 && runes[lead-1] != '\n' {
-				lead--
-			}
-			if lead >= end {
-				end = lead
-			}
+		// Include trailing markup/URLs on the matched line and blank or
+		// non-image decorative lines, stopping before the next visible text's
+		// line or any unaligned image syntax (on the same line or later lines).
+		limit := trailingLimit(runes, end, len(runes))
+		if endByte < len(norm.text) {
+			limit = trailingLimit(runes, end, norm.pos[endByte])
 		}
+		end = trailingUnitEnd(runes, end, limit)
 		loc := u.Locator
 		loc.Mapping = "exact"
 		blocks = append(blocks, types.SourceBlock{Start: start, End: end, Locator: loc})
 		cursor, floor = endByte, end
 	}
 	return blocks
+}
+
+// trailingLimit returns the start of the line holding next when that line
+// begins at or after end, or end itself when next shares end's line.
+func trailingLimit(runes []rune, end, next int) int {
+	if next >= len(runes) {
+		return len(runes)
+	}
+	lead := next
+	for lead > 0 && runes[lead-1] != '\n' {
+		lead--
+	}
+	if lead >= end {
+		return lead
+	}
+	return end
+}
+
+// trailingUnitEnd advances from end to the end of its matched line and through
+// subsequent blank or decorative lines up to limit, stopping before any
+// unaligned Markdown or HTML image syntax (on the matched line or later lines).
+func trailingUnitEnd(runes []rune, end, limit int) int {
+	pos := end
+	for pos < limit {
+		lineEnd := pos
+		for lineEnd < limit && runes[lineEnd] != '\n' {
+			lineEnd++
+		}
+		if imgAt := findFirstImageSyntax(runes[pos:lineEnd]); imgAt >= 0 {
+			return pos + imgAt
+		}
+		pos = lineEnd
+		if pos < limit && runes[pos] == '\n' {
+			pos++
+		}
+	}
+	return pos
+}
+
+func matchMarkdownImageAt(runes []rune, i int) (closeBracket, closeParen int, ok bool) {
+	if i+1 >= len(runes) || runes[i] != '!' || runes[i+1] != '[' {
+		return 0, 0, false
+	}
+	cb := indexRune(runes, ']', i+2, 4096)
+	if cb <= 0 || cb+1 >= len(runes) || runes[cb+1] != '(' {
+		return 0, 0, false
+	}
+	cp := indexRune(runes, ')', cb+2, 1<<20)
+	if cp <= 0 {
+		return 0, 0, false
+	}
+	return cb, cp, true
+}
+
+func matchHTMLImgTagAt(runes []rune, i int) (closeAngle int, ok bool) {
+	if i+4 > len(runes) || !strings.EqualFold(string(runes[i:i+4]), "<img") {
+		return 0, false
+	}
+	if i+4 < len(runes) {
+		after := runes[i+4]
+		if after != '>' && after != '/' && after != ' ' && after != '\t' && after != '\r' && after != '\n' {
+			return 0, false
+		}
+	}
+	end := indexRune(runes, '>', i+4, 4096)
+	if end <= 0 {
+		return 0, false
+	}
+	return end, true
+}
+
+func findFirstImageSyntax(runes []rune) int {
+	for i := 0; i < len(runes); i++ {
+		if _, _, ok := matchMarkdownImageAt(runes, i); ok {
+			return i
+		}
+		if _, ok := matchHTMLImgTagAt(runes, i); ok {
+			return i
+		}
+	}
+	return -1
 }
 
 // alignIndexPrefixBytes bounds the prefix used to bucket patterns. Long unit
@@ -196,6 +270,15 @@ type normalized struct {
 	end  []int
 }
 
+// semanticToken is one unit of an image-aware whole-document projection:
+// either a normalized visible rune or an opaque image structural anchor.
+type semanticToken struct {
+	isImage bool
+	r       rune
+	start   int
+	end     int
+}
+
 // normalizeMarkdown projects markdown onto its letters and digits, skipping
 // link and image destinations and HTML tags, whose URLs and attributes are
 // not text of the document.
@@ -204,20 +287,49 @@ func normalizeMarkdown(markdown string) normalized {
 	b.Grow(len(markdown))
 	pos := make([]int, 0, len(markdown))
 	ends := make([]int, 0, len(markdown))
-	emit := func(r rune, start, end int) {
-		before := b.Len()
-		b.WriteRune(r)
-		for k := before; k < b.Len(); k++ {
-			pos = append(pos, start)
-			ends = append(ends, end)
+	scanMarkdownRunes([]rune(markdown), 0, false, func(tok semanticToken) {
+		if tok.isImage {
+			return
 		}
-	}
-	runes := []rune(markdown)
+		before := b.Len()
+		b.WriteRune(tok.r)
+		for k := before; k < b.Len(); k++ {
+			pos = append(pos, tok.start)
+			ends = append(ends, tok.end)
+		}
+	})
+	return normalized{text: b.String(), pos: pos, end: ends}
+}
+
+// projectSemantic projects markdown onto normalized visible runes interleaved
+// with opaque image structural anchors carrying their original rune spans.
+func projectSemantic(markdown string) []semanticToken {
+	tokens := make([]semanticToken, 0, len(markdown))
+	scanMarkdownRunes([]rune(markdown), 0, true, func(tok semanticToken) {
+		tokens = append(tokens, tok)
+	})
+	return tokens
+}
+
+func scanMarkdownRunes(runes []rune, offset int, emitImages bool, emit func(semanticToken)) {
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
+		if emitImages {
+			if cb, cp, ok := matchMarkdownImageAt(runes, i); ok {
+				scanMarkdownRunes(runes[i+2:cb], offset+i+2, true, emit)
+				emit(semanticToken{isImage: true, start: offset + i, end: offset + cp + 1})
+				i = cp
+				continue
+			}
+		}
 		switch {
 		case r == '<' && i+1 < len(runes) && (isASCIILetter(runes[i+1]) || runes[i+1] == '/' || runes[i+1] == '!'):
 			if end := indexRune(runes, '>', i+1, 4096); end > 0 {
+				if emitImages {
+					if imgEnd, ok := matchHTMLImgTagAt(runes, i); ok && imgEnd == end {
+						emit(semanticToken{isImage: true, start: offset + i, end: offset + end + 1})
+					}
+				}
 				i = end
 				continue
 			}
@@ -242,7 +354,7 @@ func normalizeMarkdown(markdown string) normalized {
 					}
 					for j := 1; j+1 < len(context); j++ {
 						if nr, ok := matchRune(context, j); ok {
-							emit(nr, i, end+1)
+							emit(semanticToken{r: nr, start: offset + i, end: offset + end + 1})
 						}
 					}
 					i = end
@@ -251,10 +363,9 @@ func normalizeMarkdown(markdown string) normalized {
 			}
 		}
 		if nr, ok := matchRune(runes, i); ok {
-			emit(nr, i, i+1)
+			emit(semanticToken{r: nr, start: offset + i, end: offset + i + 1})
 		}
 	}
-	return normalized{text: b.String(), pos: pos, end: ends}
 }
 
 // normalizeKey projects plain text onto its letters and digits.

@@ -7,6 +7,8 @@ package sourceloc
 import (
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Tencent/WeKnora/internal/types"
 )
@@ -116,13 +118,23 @@ func (r *Remapper) lineLen(starts []int, total, j int) int {
 }
 
 // RemapBlocks re-aims blocks recorded against oldText at newText. Blocks
-// that collapse to nothing are dropped.
+// that collapse to nothing are dropped. When an image-aware semantic
+// projection proves oldText and newText differ only in URLs, line endings, or
+// markup wrappers, confirmed block boundaries (including genuinely owned
+// images) translate directly without swallowing unowned images. Otherwise
+// RemapBlocks falls back to full text alignment with image barriers.
 func RemapBlocks(blocks []types.SourceBlock, oldText, newText string) []types.SourceBlock {
 	if len(blocks) == 0 || oldText == newText {
 		return blocks
 	}
-	// Re-align full block text after markup/URL rewrites. Proportional
-	// interpolation can manufacture a location for deleted or changed content.
+	oldProj := projectSemantic(oldText)
+	newProj := projectSemantic(newText)
+	if sameSemanticProjection(oldProj, newProj) {
+		return remapByProjection(blocks, oldText, newText, oldProj, newProj)
+	}
+	// Projections differ (text/image added, deleted, or modified): fall back
+	// to full text verification with image barriers so unowned images and
+	// newly inserted text never inherit exact provenance.
 	oldRunes := []rune(oldText)
 	units := make([]Unit, 0, len(blocks))
 	for _, b := range blocks {
@@ -133,6 +145,167 @@ func RemapBlocks(blocks []types.SourceBlock, oldText, newText string) []types.So
 		units = append(units, Unit{Text: text, Locator: b.Locator})
 	}
 	return Align(newText, units)
+}
+
+func sameSemanticProjection(a, b []semanticToken) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].isImage != b[i].isImage || a[i].r != b[i].r {
+			return false
+		}
+	}
+	return true
+}
+
+func remapByProjection(
+	blocks []types.SourceBlock, oldText, newText string, oldProj, newProj []semanticToken,
+) []types.SourceBlock {
+	oldLen := utf8.RuneCountInString(oldText)
+	newRunes := []rune(newText)
+	sorted := append([]types.SourceBlock(nil), blocks...)
+	SortBlocks(sorted)
+
+	n := len(newProj)
+	newVisible, newVisibleEnds, newVisibleRunes, newVisibleByteOffsets := projectedVisibleText(newProj)
+	prefixMaxNewEnd := make([]int, n+1)
+	for k := 0; k < n; k++ {
+		prefixMaxNewEnd[k+1] = max(prefixMaxNewEnd[k], newProj[k].end)
+	}
+	suffixMinNewStart := make([]int, n+1)
+	suffixMinNewStart[n] = len(newRunes)
+	for k := n - 1; k >= 0; k-- {
+		suffixMinNewStart[k] = min(suffixMinNewStart[k+1], newProj[k].start)
+	}
+	// oldProj is ordered by emission; alt tokens inside ![alt](url) sit inside
+	// the immediately following IMAGE token's [start, end), so suffixMinOldStart
+	// lets us stop scanning once no later token can start before b.End.
+	suffixMinOldStart := make([]int, len(oldProj)+1)
+	suffixMinOldStart[len(oldProj)] = oldLen
+	for k := len(oldProj) - 1; k >= 0; k-- {
+		suffixMinOldStart[k] = min(suffixMinOldStart[k+1], oldProj[k].start)
+	}
+
+	out := make([]types.SourceBlock, 0, len(sorted))
+	floor, cursor := 0, 0
+	for _, b := range sorted {
+		if b.Start < 0 || b.End > oldLen || b.End <= b.Start {
+			continue
+		}
+		for cursor > 0 && oldProj[cursor-1].end > b.Start {
+			cursor--
+		}
+		for cursor < len(oldProj) && oldProj[cursor].end <= b.Start {
+			cursor++
+		}
+		lo, hi := -1, -1
+		partialToken := false
+		for k := cursor; k < len(oldProj) && suffixMinOldStart[k] < b.End; k++ {
+			tok := oldProj[k]
+			if tok.end <= b.Start || tok.start >= b.End {
+				continue
+			}
+			// A partial overlap cannot authorize the token's whole destination span.
+			if b.Start > tok.start || b.End < tok.end {
+				partialToken = true
+				break
+			}
+			if lo < 0 {
+				lo = k
+			}
+			hi = k
+		}
+		if lo < 0 || partialToken {
+			continue
+		}
+		cursor = hi + 1
+
+		newStart, newEnd := newProj[lo].start, newProj[hi].end
+		minOldStart, maxOldEnd := oldProj[lo].start, oldProj[lo].end
+		for k := lo; k <= hi; k++ {
+			newStart = min(newStart, newProj[k].start)
+			newEnd = max(newEnd, newProj[k].end)
+			minOldStart = min(minOldStart, oldProj[k].start)
+			maxOldEnd = max(maxOldEnd, oldProj[k].end)
+		}
+		if !numericProjectionRangeOK(newVisible, newVisibleRunes, newVisibleByteOffsets, newVisibleEnds[lo], newVisibleEnds[hi+1]) {
+			continue
+		}
+		prevNewEnd := prefixMaxNewEnd[lo]
+		nextNewStart := suffixMinNewStart[hi+1]
+		if b.Start < minOldStart {
+			leadFloor := max(floor, prevNewEnd)
+			newStart = max(leadFloor, lineLeadStart(newRunes, newStart, leadFloor))
+		}
+		if b.End > maxOldEnd && newEnd < nextNewStart {
+			limit := trailingLimit(newRunes, newEnd, nextNewStart)
+			newEnd = trailingUnitEnd(newRunes, newEnd, limit)
+		}
+		if newEnd <= newStart {
+			continue
+		}
+		loc := b.Locator
+		loc.Mapping = "exact"
+		out = append(out, types.SourceBlock{Start: newStart, End: newEnd, Locator: loc})
+		floor = newEnd
+	}
+	return out
+}
+
+func projectedVisibleText(tokens []semanticToken) (string, []int, []rune, []int) {
+	var visible strings.Builder
+	offsets := make([]int, len(tokens)+1)
+	var runes []rune
+	byteOffsets := []int{0}
+	runeOffset := 0
+	for i, tok := range tokens {
+		offsets[i] = runeOffset
+		if !tok.isImage {
+			visible.WriteRune(tok.r)
+			runes = append(runes, tok.r)
+			byteOffsets = append(byteOffsets, visible.Len())
+			runeOffset++
+		}
+	}
+	offsets[len(tokens)] = runeOffset
+	return visible.String(), offsets, runes, byteOffsets
+}
+
+func numericProjectionRangeOK(text string, runes []rune, byteOffsets []int, start, end int) bool {
+	if start < 0 || end > len(runes) || end < start {
+		return false
+	}
+	if start == end {
+		return true
+	}
+	for i := start; i < end; {
+		if !isNumericProjectionRune(runes[i]) {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < end && isNumericProjectionRune(runes[j]) {
+			j++
+		}
+		key := string(runes[i:j])
+		hasDigit := false
+		for _, r := range key {
+			if unicode.IsDigit(r) {
+				hasDigit = true
+				break
+			}
+		}
+		if hasDigit && !normalizedBoundaryOK(text, byteOffsets[i], key) {
+			return false
+		}
+		i = j
+	}
+	return true
+}
+
+func isNumericProjectionRune(r rune) bool {
+	return unicode.IsDigit(r) || strings.ContainsRune(".,:/+−-%‰", r)
 }
 
 // splitLines returns each line's comparison key (without its line break or a

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from multiprocessing import Manager
 from typing import Any, Dict, List, Optional, Tuple
+import zipfile
 
 # patch from https://github.com/python-openxml/python-docx/issues/1105#issuecomment-1298075246
 from docx.opc.pkgreader import _SerializedRelationships, _SerializedRelationship
@@ -59,9 +60,31 @@ from PIL import Image
 from docreader.config import CONFIG
 from docreader.models.document import Document as DocumentModel
 from docreader.parser.base_parser import BaseParser
+from docreader.parser.office_content_guard import ensure_supported_docx_body
+from docreader.parser.office_locator import office_source_blocks
 from docreader.utils import endecode
 
 logger = logging.getLogger(__name__)
+
+
+def _guard_docx_body(content: bytes) -> None:
+    try:
+        ensure_supported_docx_body(content)
+    except zipfile.BadZipFile:
+        # Unopenable ZIP containers (e.g. non-ZIP bytes) keep DocxParser's
+        # existing failure path (logging + empty DocumentModel); all
+        # OfficeContentGuardError failures remain terminal.
+        return
+
+
+def _attach_docx_source_blocks(
+    content: bytes, document: DocumentModel
+) -> DocumentModel:
+    if not document.source_blocks:
+        document.source_blocks = office_source_blocks(
+            content, "docx", document.content
+        )
+    return document
 
 _W_P = qn("w:p")
 _W_TBL = qn("w:tbl")
@@ -252,6 +275,7 @@ class DocxParser(BaseParser):
         """Parse DOCX document, extract text content and image Markdown links"""
         logger.info(f"Parsing DOCX document, content size: {len(content)} bytes")
         logger.info(f"Max pages limit set to: {self.max_pages}")
+        _guard_docx_body(content)
 
         start_time = time.time()
         # Use concurrent processing to handle the document
@@ -352,7 +376,9 @@ class DocxParser(BaseParser):
             )
 
             image_parts.update(inline_images)
-            return DocumentModel(content=text, images=image_parts)
+            return _attach_docx_source_blocks(
+                content, DocumentModel(content=text, images=image_parts)
+            )
         except Exception as e:
             logger.error(f"Error parsing DOCX document: {str(e)}")
             logger.error(f"Detailed stack trace: {traceback.format_exc()}")
@@ -368,6 +394,7 @@ class DocxParser(BaseParser):
             Parsed text
         """
         logger.info("Attempting to parse document using simplified method")
+        _guard_docx_body(content)
         start_time = time.time()
         try:
             doc = Document(BytesIO(content))
@@ -407,7 +434,9 @@ class DocxParser(BaseParser):
                 logger.warning("No text extracted using simplified method")
                 return DocumentModel()
 
-            return DocumentModel(content=result_text)
+            return _attach_docx_source_blocks(
+                content, DocumentModel(content=result_text)
+            )
         except Exception as backup_error:
             processing_time = time.time() - start_time
             logger.error(

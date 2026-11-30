@@ -76,6 +76,331 @@ func TestRemapBlocksKeepsRewrittenLinesOnTheirPages(t *testing.T) {
 	}
 }
 
+// Synthetic generic remapper unit tests (not producer projections):
+// verify that URL rewriting keeps images genuinely owned inside a verified
+// source span while never expanding an exact block over unowned standalone
+// images (at EOF, between blocks, or as HTML <img>).
+func TestRemapBlocksPreservesOwnedImagesAndExcludesUnownedImages(t *testing.T) {
+	t.Run("synthetic_owned_images_preserved_across_url_rewrite", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			oldText string
+			newText string
+			blocks  []types.SourceBlock
+			want    int
+		}{
+			{
+				name:    "inline_same_line",
+				oldText: "见图 ![](images/a.png) 说明",
+				newText: "见图 ![](resource://1/a.png) 说明",
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("见图 ![](images/a.png) 说明")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2}},
+				},
+				want: 2,
+			},
+			{
+				name:    "trailing_line_inside_block",
+				oldText: "第一页正文\n\n![](images/a.png)\n\n第二页正文",
+				newText: "第一页正文\n\n![](resource://1/a.png)\n\n第二页正文",
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("第一页正文\n\n![](images/a.png)")), Locator: types.SourceLocator{Type: types.SourceLocatorPDF, Page: 1}},
+					{Start: len([]rune("第一页正文\n\n![](images/a.png)\n\n")), End: len([]rune("第一页正文\n\n![](images/a.png)\n\n第二页正文")), Locator: types.SourceLocator{Type: types.SourceLocatorPDF, Page: 2}},
+				},
+				want: 1,
+			},
+			{
+				name:    "leading_line_inside_block",
+				oldText: "![](images/a.png)\n\n第一页正文",
+				newText: "![](resource://1/a.png)\n\n第一页正文",
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("![](images/a.png)\n\n第一页正文")), Locator: types.SourceLocator{Type: types.SourceLocatorPDF, Page: 1}},
+				},
+				want: 1,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				remapped := RemapBlocks(tc.blocks, tc.oldText, tc.newText)
+				idx := NewIndex(tc.newText, remapped)
+				require.NotNil(t, idx)
+				at := strings.Index(tc.newText, "resource://")
+				require.GreaterOrEqual(t, at, 0)
+				locs := idx.LocatorsAt(utf8.RuneCountInString(tc.newText[:at]))
+				require.Len(t, locs, 1)
+				if locs[0].Type == types.SourceLocatorDocx {
+					assert.Equal(t, tc.want, locs[0].Block)
+				} else {
+					assert.Equal(t, tc.want, locs[0].Page)
+				}
+			})
+		}
+	})
+
+	t.Run("synthetic_unowned_standalone_images_remain_unlocated", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			oldText string
+			newText string
+			blocks  []types.SourceBlock
+		}{
+			{
+				name:    "trailing_unowned_eof",
+				oldText: "第一段正文\n\n![](images/unowned.png)",
+				newText: "第一段正文\n\n![](resource://1/unowned.png)",
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("第一段正文")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 1}},
+				},
+			},
+			{
+				name:    "middle_unowned_between_blocks",
+				oldText: "第一段正文\n\n![](images/unowned.png)\n\n第二段正文",
+				newText: "第一段正文\n\n![](resource://1/unowned.png)\n\n第二段正文",
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("第一段正文")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 1}},
+					{Start: len([]rune("第一段正文\n\n![](images/unowned.png)\n\n")), End: len([]rune("第一段正文\n\n![](images/unowned.png)\n\n第二段正文")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 3}},
+				},
+			},
+			{
+				name:    "html_img_trailing_unowned",
+				oldText: "第一段正文\n\n<img src=\"images/unowned.png\">",
+				newText: "第一段正文\n\n![](resource://1/unowned.png)",
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("第一段正文")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 1}},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				remapped := RemapBlocks(tc.blocks, tc.oldText, tc.newText)
+				idx := NewIndex(tc.newText, remapped)
+				require.NotNil(t, idx)
+				at := strings.Index(tc.newText, "resource://")
+				require.GreaterOrEqual(t, at, 0)
+				assert.Empty(t, idx.LocatorsAt(utf8.RuneCountInString(tc.newText[:at])))
+			})
+		}
+	})
+
+	t.Run("synthetic_unowned_same_line_images_stay_unknown", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			oldText string
+			newText string
+			blocks  []types.SourceBlock
+		}{
+			{
+				name:    "same_line_trailing_empty_alt_markdown",
+				oldText: "Body text ![](images/after.png)",
+				newText: "Body text ![](resource://1/after.png)",
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("Body text ")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2, Mapping: "exact"}},
+				},
+			},
+			{
+				name:    "same_line_trailing_alt_markdown",
+				oldText: "Body text ![fig](images/after.png)",
+				newText: "Body text ![fig](resource://1/after.png)",
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("Body text ")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2, Mapping: "exact"}},
+				},
+			},
+			{
+				name:    "same_line_trailing_html_img",
+				oldText: `Body text <img src="images/after.png">`,
+				newText: `Body text <img src="resource://1/after.png">`,
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("Body text ")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2, Mapping: "exact"}},
+				},
+			},
+			{
+				name:    "same_line_leading_markdown",
+				oldText: "![](images/before.png) Body text",
+				newText: "![](resource://1/before.png) Body text",
+				blocks: []types.SourceBlock{
+					{Start: len([]rune("![](images/before.png) ")), End: len([]rune("![](images/before.png) Body text")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2, Mapping: "exact"}},
+				},
+			},
+			{
+				name:    "same_line_leading_html_img",
+				oldText: `<img src="images/before.png"> Body text`,
+				newText: `<img src="resource://1/before.png"> Body text`,
+				blocks: []types.SourceBlock{
+					{Start: len([]rune(`<img src="images/before.png"> `)), End: len([]rune(`<img src="images/before.png"> Body text`)), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2, Mapping: "exact"}},
+				},
+			},
+			{
+				name:    "same_line_trailing_markdown_when_other_text_changed",
+				oldText: "Intro OLD\n\nBody text ![](images/after.png)",
+				newText: "Intro NEW\n\nBody text ![](resource://1/after.png)",
+				blocks: []types.SourceBlock{
+					{Start: len([]rune("Intro OLD\n\n")), End: len([]rune("Intro OLD\n\nBody text ")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2, Mapping: "exact"}},
+				},
+			},
+			{
+				name:    "same_line_trailing_html_img_when_other_text_changed",
+				oldText: "Intro OLD\n\nBody text <img src=\"images/after.png\">",
+				newText: "Intro NEW\n\nBody text <img src=\"resource://1/after.png\">",
+				blocks: []types.SourceBlock{
+					{Start: len([]rune("Intro OLD\n\n")), End: len([]rune("Intro OLD\n\nBody text ")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2, Mapping: "exact"}},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				remapped := RemapBlocks(tc.blocks, tc.oldText, tc.newText)
+				idx := NewIndex(tc.newText, remapped)
+				require.NotNil(t, idx)
+				at := strings.Index(tc.newText, "resource://")
+				require.GreaterOrEqual(t, at, 0)
+				assert.Empty(t, idx.LocatorsAt(utf8.RuneCountInString(tc.newText[:at])))
+				bodyAt := strings.Index(tc.newText, "Body text")
+				require.GreaterOrEqual(t, bodyAt, 0)
+				bodyLocs := idx.LocatorsAt(utf8.RuneCountInString(tc.newText[:bodyAt]))
+				require.Len(t, bodyLocs, 1)
+				assert.Equal(t, 2, bodyLocs[0].Block)
+			})
+		}
+	})
+
+	t.Run("synthetic_owned_image_restoration_must_not_claim_inserted_text", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			oldText string
+			newText string
+		}{
+			{
+				name:    "inserted_text_before_owned_trailing_image",
+				oldText: "Alpha\n\n![](images/a.png)",
+				newText: "Alpha\n\nUNRELATED\n\n![](resource://1/a.png)",
+			},
+			{
+				name:    "inserted_text_after_owned_leading_image",
+				oldText: "![](images/a.png)\n\nAlpha",
+				newText: "![](resource://1/a.png)\n\nUNRELATED\n\nAlpha",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				blocks := []types.SourceBlock{
+					{Start: 0, End: len([]rune(tc.oldText)), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 1, Mapping: "exact"}},
+				}
+				remapped := RemapBlocks(blocks, tc.oldText, tc.newText)
+				idx := NewIndex(tc.newText, remapped)
+				require.NotNil(t, idx)
+
+				unrelatedAt := strings.Index(tc.newText, "UNRELATED")
+				require.GreaterOrEqual(t, unrelatedAt, 0)
+				assert.Empty(t, idx.LocatorsAt(utf8.RuneCountInString(tc.newText[:unrelatedAt])),
+					"inserted visible text must never inherit original exact evidence")
+
+				imgAt := strings.Index(tc.newText, "resource://")
+				require.GreaterOrEqual(t, imgAt, 0)
+				assert.Empty(t, idx.LocatorsAt(utf8.RuneCountInString(tc.newText[:imgAt])),
+					"image across an unknown inserted text gap must remain conservatively unknown")
+
+				alphaAt := strings.Index(tc.newText, "Alpha")
+				require.GreaterOrEqual(t, alphaAt, 0)
+				alphaLocs := idx.LocatorsAt(utf8.RuneCountInString(tc.newText[:alphaAt]))
+				require.Len(t, alphaLocs, 1)
+				assert.Equal(t, 1, alphaLocs[0].Block)
+			})
+		}
+	})
+}
+
+// These synthetic generic remapper cases exercise partial token boundaries;
+// the accepted Office fixtures remain the evidence for real producers.
+func TestRemapBlocksDoNotExpandPartialSemanticTokens(t *testing.T) {
+	t.Run("partial_image_token_does_not_authorize_its_url", func(t *testing.T) {
+		oldText := "Prefix ![Alpha](images/a.png) Tail"
+		newText := "Prefix ![Alpha](resource://1/a.png) Tail"
+		imageAt := runeIndex(oldText, "![Alpha]")
+		imageEnd := runeIndex(oldText, " Tail")
+		cases := []struct {
+			name       string
+			start, end int
+		}{
+			{name: "alt_only", start: runeIndex(oldText, "Alpha"), end: runeIndex(oldText, "Alpha") + len([]rune("Alpha"))},
+			{name: "partial_prefix", start: imageAt + 1, end: imageEnd},
+			{name: "partial_suffix", start: imageAt, end: imageEnd - 1},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				blocks := []types.SourceBlock{{Start: tc.start, End: tc.end, Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2}}}
+				remapped := RemapBlocks(blocks, oldText, newText)
+				idx := NewIndex(newText, remapped)
+				urlAt := runeIndex(newText, "resource://")
+				assert.Empty(t, idx.LocatorsAt(urlAt), "partial ownership cannot authorize the whole opaque image token")
+			})
+		}
+	})
+
+	t.Run("partial_multirune_entity_token_stays_unknown", func(t *testing.T) {
+		oldText := "Prefix &eacute; Tail"
+		newText := "Prefix é Tail"
+		entityAt := runeIndex(oldText, "&eacute;")
+		blocks := []types.SourceBlock{{Start: entityAt + 2, End: entityAt + 5, Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2}}}
+		remapped := RemapBlocks(blocks, oldText, newText)
+		idx := NewIndex(newText, remapped)
+		assert.Empty(t, idx.LocatorsAt(runeIndex(newText, "é")), "a partial source slice cannot authorize a full decoded entity")
+	})
+}
+
+func TestRemapBlocksProjectionPreservesNumericBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		oldText string
+		start   int
+	}{
+		{name: "newline_merge", oldText: "13\n\n3", start: runeIndex("13\n\n3", "\n\n3") + 2},
+		{name: "space_merge", oldText: "13 3", start: runeIndex("13 3", " 3") + 1},
+	} {
+		t.Run(tc.name+"_cannot_become_part_of_longer_number", func(t *testing.T) {
+			newText := "133"
+			blocks := []types.SourceBlock{{Start: tc.start, End: tc.start + 1, Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2}}}
+			assert.Empty(t, Align(newText, []Unit{{Text: "3", Locator: blocks[0].Locator}}), "the existing matcher rejects a unit embedded in a longer number")
+			remapped := RemapBlocks(blocks, tc.oldText, newText)
+			idx := NewIndex(newText, remapped)
+			assert.Empty(t, idx.LocatorsAt(2), "the original standalone number must not point inside 133")
+		})
+	}
+
+	t.Run("standalone_number_survives_url_rewrite", func(t *testing.T) {
+		oldText := "Value 3 ![](images/a.png)"
+		newText := "Value 3 ![](resource://1/a.png)"
+		start := runeIndex(oldText, "Value")
+		blocks := []types.SourceBlock{{Start: start, End: len([]rune(oldText)), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2}}}
+		remapped := RemapBlocks(blocks, oldText, newText)
+		idx := NewIndex(newText, remapped)
+		assert.Len(t, idx.LocatorsAt(runeIndex(newText, "3")), 1)
+	})
+}
+
+func TestRemapBlocksPreservesFullyOwnedImageOnlySpans(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		oldText string
+		newText string
+	}{
+		{name: "empty_alt_markdown", oldText: "![](images/a.png)", newText: "![](resource://1/a.png)"},
+		{name: "html_image_only", oldText: `<img src="images/a.png">`, newText: `<img src="resource://1/a.png">`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blocks := []types.SourceBlock{{Start: 0, End: len([]rune(tc.oldText)), Locator: types.SourceLocator{Type: types.SourceLocatorPDF, Page: 1, Mapping: "exact"}}}
+			oldLocators := NewIndex(tc.oldText, blocks).LocatorsAt(runeIndex(tc.oldText, "images/"))
+			require.Len(t, oldLocators, 1)
+			assert.Equal(t, 1, oldLocators[0].Page)
+
+			remapped := RemapBlocks(blocks, tc.oldText, tc.newText)
+			locators := NewIndex(tc.newText, remapped).LocatorsAt(runeIndex(tc.newText, "resource://"))
+			require.Len(t, locators, 1, "fully source-owned image-only spans survive pure URL rewrites")
+			assert.Equal(t, oldLocators[0], locators[0], "the rewritten image keeps its original source identity")
+			assert.Equal(t, 1, locators[0].Page)
+			assert.Equal(t, "exact", locators[0].Mapping)
+		})
+	}
+}
+
 func TestAlignPlacesUnitsInOrder(t *testing.T) {
 	md := "# 公路工程\n\n8.14.11 索夹与吊索施工应符合下列规定：\n\n1. 在满足施工需要的前提下，应减小猫道面层开孔面积。\n\n" +
 		"![图](data:image/png;base64,QUJDREVGR0g=)\n\n| 列 | 值 |\n| --- | --- |\n| 高度 | 12m |\n"
