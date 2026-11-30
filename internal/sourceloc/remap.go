@@ -7,6 +7,7 @@ package sourceloc
 import (
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/Tencent/WeKnora/internal/types"
@@ -167,6 +168,7 @@ func remapByProjection(
 	SortBlocks(sorted)
 
 	n := len(newProj)
+	newVisible, newVisibleEnds, newVisibleRunes, newVisibleByteOffsets := projectedVisibleText(newProj)
 	prefixMaxNewEnd := make([]int, n+1)
 	for k := 0; k < n; k++ {
 		prefixMaxNewEnd[k+1] = max(prefixMaxNewEnd[k], newProj[k].end)
@@ -198,17 +200,23 @@ func remapByProjection(
 			cursor++
 		}
 		lo, hi := -1, -1
+		partialToken := false
 		for k := cursor; k < len(oldProj) && suffixMinOldStart[k] < b.End; k++ {
 			tok := oldProj[k]
 			if tok.end <= b.Start || tok.start >= b.End {
 				continue
+			}
+			// A partial overlap cannot authorize the token's whole destination span.
+			if b.Start > tok.start || b.End < tok.end {
+				partialToken = true
+				break
 			}
 			if lo < 0 {
 				lo = k
 			}
 			hi = k
 		}
-		if lo < 0 {
+		if lo < 0 || partialToken {
 			continue
 		}
 		cursor = hi + 1
@@ -220,6 +228,9 @@ func remapByProjection(
 			newEnd = max(newEnd, newProj[k].end)
 			minOldStart = min(minOldStart, oldProj[k].start)
 			maxOldEnd = max(maxOldEnd, oldProj[k].end)
+		}
+		if !numericProjectionRangeOK(newVisible, newVisibleRunes, newVisibleByteOffsets, newVisibleEnds[lo], newVisibleEnds[hi+1]) {
+			continue
 		}
 		prevNewEnd := prefixMaxNewEnd[lo]
 		nextNewStart := suffixMinNewStart[hi+1]
@@ -240,6 +251,58 @@ func remapByProjection(
 		floor = newEnd
 	}
 	return out
+}
+
+func projectedVisibleText(tokens []semanticToken) (string, []int, []rune, []int) {
+	var visible strings.Builder
+	offsets := make([]int, len(tokens)+1)
+	var runes []rune
+	byteOffsets := []int{0}
+	runeOffset := 0
+	for i, tok := range tokens {
+		offsets[i] = runeOffset
+		if !tok.isImage {
+			visible.WriteRune(tok.r)
+			runes = append(runes, tok.r)
+			byteOffsets = append(byteOffsets, visible.Len())
+			runeOffset++
+		}
+	}
+	offsets[len(tokens)] = runeOffset
+	return visible.String(), offsets, runes, byteOffsets
+}
+
+func numericProjectionRangeOK(text string, runes []rune, byteOffsets []int, start, end int) bool {
+	if start < 0 || end > len(runes) || end <= start {
+		return false
+	}
+	for i := start; i < end; {
+		if !isNumericProjectionRune(runes[i]) {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < end && isNumericProjectionRune(runes[j]) {
+			j++
+		}
+		key := string(runes[i:j])
+		hasDigit := false
+		for _, r := range key {
+			if unicode.IsDigit(r) {
+				hasDigit = true
+				break
+			}
+		}
+		if hasDigit && !normalizedBoundaryOK(text, byteOffsets[i], key) {
+			return false
+		}
+		i = j
+	}
+	return true
+}
+
+func isNumericProjectionRune(r rune) bool {
+	return unicode.IsDigit(r) || strings.ContainsRune(".,:/+−-%‰", r)
 }
 
 // splitLines returns each line's comparison key (without its line break or a

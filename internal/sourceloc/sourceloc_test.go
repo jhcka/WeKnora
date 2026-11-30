@@ -308,6 +308,74 @@ func TestRemapBlocksPreservesOwnedImagesAndExcludesUnownedImages(t *testing.T) {
 	})
 }
 
+// These synthetic generic remapper cases exercise partial token boundaries;
+// the accepted Office fixtures remain the evidence for real producers.
+func TestRemapBlocksDoNotExpandPartialSemanticTokens(t *testing.T) {
+	t.Run("partial_image_token_does_not_authorize_its_url", func(t *testing.T) {
+		oldText := "Prefix ![Alpha](images/a.png) Tail"
+		newText := "Prefix ![Alpha](resource://1/a.png) Tail"
+		imageAt := runeIndex(oldText, "![Alpha]")
+		imageEnd := runeIndex(oldText, " Tail")
+		cases := []struct {
+			name       string
+			start, end int
+		}{
+			{name: "alt_only", start: runeIndex(oldText, "Alpha"), end: runeIndex(oldText, "Alpha") + len([]rune("Alpha"))},
+			{name: "partial_prefix", start: imageAt + 1, end: imageEnd},
+			{name: "partial_suffix", start: imageAt, end: imageEnd - 1},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				blocks := []types.SourceBlock{{Start: tc.start, End: tc.end, Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2}}}
+				remapped := RemapBlocks(blocks, oldText, newText)
+				idx := NewIndex(newText, remapped)
+				urlAt := runeIndex(newText, "resource://")
+				assert.Empty(t, idx.LocatorsAt(urlAt), "partial ownership cannot authorize the whole opaque image token")
+			})
+		}
+	})
+
+	t.Run("partial_multirune_entity_token_stays_unknown", func(t *testing.T) {
+		oldText := "Prefix &eacute; Tail"
+		newText := "Prefix é Tail"
+		entityAt := runeIndex(oldText, "&eacute;")
+		blocks := []types.SourceBlock{{Start: entityAt + 2, End: entityAt + 5, Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2}}}
+		remapped := RemapBlocks(blocks, oldText, newText)
+		idx := NewIndex(newText, remapped)
+		assert.Empty(t, idx.LocatorsAt(runeIndex(newText, "é")), "a partial source slice cannot authorize a full decoded entity")
+	})
+}
+
+func TestRemapBlocksProjectionPreservesNumericBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		oldText string
+		start   int
+	}{
+		{name: "newline_merge", oldText: "13\n\n3", start: runeIndex("13\n\n3", "\n\n3") + 2},
+		{name: "space_merge", oldText: "13 3", start: runeIndex("13 3", " 3") + 1},
+	} {
+		t.Run(tc.name+"_cannot_become_part_of_longer_number", func(t *testing.T) {
+			newText := "133"
+			blocks := []types.SourceBlock{{Start: tc.start, End: tc.start + 1, Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2}}}
+			assert.Empty(t, Align(newText, []Unit{{Text: "3", Locator: blocks[0].Locator}}), "the existing matcher rejects a unit embedded in a longer number")
+			remapped := RemapBlocks(blocks, tc.oldText, newText)
+			idx := NewIndex(newText, remapped)
+			assert.Empty(t, idx.LocatorsAt(2), "the original standalone number must not point inside 133")
+		})
+	}
+
+	t.Run("standalone_number_survives_url_rewrite", func(t *testing.T) {
+		oldText := "Value 3 ![](images/a.png)"
+		newText := "Value 3 ![](resource://1/a.png)"
+		start := runeIndex(oldText, "Value")
+		blocks := []types.SourceBlock{{Start: start, End: len([]rune(oldText)), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2}}}
+		remapped := RemapBlocks(blocks, oldText, newText)
+		idx := NewIndex(newText, remapped)
+		assert.Len(t, idx.LocatorsAt(runeIndex(newText, "3")), 1)
+	})
+}
+
 func TestAlignPlacesUnitsInOrder(t *testing.T) {
 	md := "# 公路工程\n\n8.14.11 索夹与吊索施工应符合下列规定：\n\n1. 在满足施工需要的前提下，应减小猫道面层开孔面积。\n\n" +
 		"![图](data:image/png;base64,QUJDREVGR0g=)\n\n| 列 | 值 |\n| --- | --- |\n| 高度 | 12m |\n"
