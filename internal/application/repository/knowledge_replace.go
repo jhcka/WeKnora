@@ -21,9 +21,13 @@ func (r *knowledgeRepository) ReplaceKnowledge(
 		// The primary-key lookup locks only the source row. Comparing the snapshot
 		// prevents a second sync from replacing a row another writer has retired
 		// or changed while this sync was preparing its replacement.
-		result := tx.Where("id = ? AND tenant_id = ? AND knowledge_base_id = ? AND updated_at = ?",
-			before.ID, before.TenantID, before.KnowledgeBaseID, before.UpdatedAt).
-			Delete(&types.Knowledge{})
+		result := tx.Model(&types.Knowledge{}).
+			Where("id = ? AND tenant_id = ? AND knowledge_base_id = ? AND updated_at = ?",
+				before.ID, before.TenantID, before.KnowledgeBaseID, before.UpdatedAt).
+			Updates(map[string]any{
+				"deleted_at":             gorm.Expr("CURRENT_TIMESTAMP"),
+				"delete_cleanup_pending": true,
+			})
 		if result.Error != nil {
 			return result.Error
 		}

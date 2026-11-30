@@ -86,7 +86,9 @@ CREATE TABLE knowledges (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     deleted_at TIMESTAMP NULL DEFAULT NULL,
     processed_at TIMESTAMP,
-    error_message TEXT
+    error_message TEXT,
+    delete_cleanup_pending BOOLEAN NOT NULL DEFAULT FALSE,
+    delete_cleanup_image_info TEXT NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE INDEX idx_knowledges_tenant_id ON knowledges(tenant_id, knowledge_base_id);

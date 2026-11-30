@@ -279,6 +279,12 @@ type KnowledgeRepository interface {
 	ListKnowledgeDeletePending(ctx context.Context, tenantID uint64, ids []string) ([]*types.Knowledge, error)
 	// MarkKnowledgeDeletePending persists the retry marker before soft deletion.
 	MarkKnowledgeDeletePending(ctx context.Context, tenantID uint64, ids []string) error
+	// StoreKnowledgeDeleteImageInfo preserves extracted image data before deleting chunks.
+	StoreKnowledgeDeleteImageInfo(ctx context.Context, tenantID uint64, imageInfo []ChunkImageInfo) error
+	// FinalizeKnowledgeDelete adjusts tenant storage and clears pending markers atomically.
+	FinalizeKnowledgeDelete(ctx context.Context, tenantID uint64, ids []string, hardDelete bool) error
+	// ListPendingKnowledgeDeleteByDataSource finds retired tombstones for sync recovery.
+	ListPendingKnowledgeDeleteByDataSource(ctx context.Context, tenantID uint64, kbID, dataSourceID, externalID string) ([]*types.Knowledge, error)
 	GetKnowledgeBatch(ctx context.Context, tenantID uint64, ids []string) ([]*types.Knowledge, error)
 	// GetKnowledgeBatchByIDOnly returns knowledge by IDs without tenant filter
 	// (for shared-KB resolution; callers check permissions on every row).

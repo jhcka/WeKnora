@@ -25,6 +25,21 @@ type knowledgeReplacement struct {
 	keepFile  bool // a failed commit/read may still have published the new path
 }
 
+type datasourceDeleteLifecycle interface {
+	DeleteKnowledgeForDataSource(context.Context, string) error
+	DeleteKnowledgeListForDataSource(context.Context, []string) error
+	RetryPendingDataSourceDeletes(context.Context, *types.Knowledge, string, string) (bool, error)
+	EnqueueRetiredKnowledgeDeleteRetry(context.Context, *types.Knowledge) error
+}
+
+func (s *knowledgeService) DeleteKnowledgeForDataSource(ctx context.Context, id string) error {
+	return s.DeleteKnowledge(withHardDeleteKnowledgeFinalize(ctx), id)
+}
+
+func (s *knowledgeService) DeleteKnowledgeListForDataSource(ctx context.Context, ids []string) error {
+	return s.DeleteKnowledgeList(withHardDeleteKnowledgeFinalize(ctx), ids)
+}
+
 func (s *knowledgeService) checkKnowledgeForCreation(ctx context.Context, tenantID uint64, kbID string,
 	replacement *knowledgeReplacement, params *types.KnowledgeCheckParams,
 ) (bool, *types.Knowledge, error) {
@@ -86,6 +101,17 @@ func (s *knowledgeService) ReplaceKnowledgeFromDataSource(ctx context.Context, k
 		stored["datasource_id"] != metadata["datasource_id"] || stored["external_id"] != metadata["external_id"] {
 		return nil, fmt.Errorf("datasource knowledge identity changed")
 	}
+	cleanedPending, err := s.RetryPendingDataSourceDeletes(plan.ctx, previous, metadata["datasource_id"], metadata["external_id"])
+	if err != nil {
+		return nil, fmt.Errorf("finish pending cleanup before replacing datasource knowledge: %w", err)
+	}
+	if cleanedPending {
+		freshTenant, err := s.tenantRepo.GetTenantByID(plan.ctx, previous.TenantID)
+		if err != nil {
+			return nil, fmt.Errorf("refresh tenant storage after pending cleanup: %w", err)
+		}
+		plan.ctx = context.WithValue(plan.ctx, types.TenantInfoContextKey, freshTenant)
+	}
 	if err := s.validateKnowledgeTagIDs(plan.ctx, previous.TenantID, previous.KnowledgeBaseID, tagIDs); err != nil {
 		return nil, err
 	}
@@ -118,18 +144,37 @@ func (s *knowledgeService) ReplaceKnowledgeFromDataSource(ctx context.Context, k
 	// The old row is already soft-deleted, so do not mark/save it again (which
 	// could resurrect it). Keep the tombstone if external cleanup fails.
 	plan.rowsDeleted = true
+	plan.hardDeleteOnFinalize = true
 	plan.ctx = context.WithoutCancel(plan.ctx)
 	var retireErr error
 	if cleanupErr := s.executeKnowledgeDelete(plan, true); cleanupErr != nil {
 		logger.Warnf(plan.ctx, "Replacement committed; failed to clean retired knowledge %s: %v",
 			knowledgeID, cleanupErr)
-		retireErr = fmt.Errorf("clean retired datasource knowledge %s: %w", knowledgeID, cleanupErr)
-	} else if cleanupErr := s.repo.HardDeleteKnowledge(plan.ctx, previous.TenantID, knowledgeID); cleanupErr != nil {
-		logger.Warnf(plan.ctx, "Replacement committed; failed to remove retired knowledge %s: %v",
-			knowledgeID, cleanupErr)
-		retireErr = fmt.Errorf("remove retired datasource knowledge %s: %w", knowledgeID, cleanupErr)
+		retireErr = errors.Join(
+			fmt.Errorf("clean retired datasource knowledge %s: %w", knowledgeID, cleanupErr),
+			s.EnqueueRetiredKnowledgeDeleteRetry(plan.ctx, previous),
+		)
 	}
 	return created, errors.Join(err, retireErr)
+}
+
+func (s *knowledgeService) RetryPendingDataSourceDeletes(
+	ctx context.Context, current *types.Knowledge, dataSourceID, externalID string,
+) (bool, error) {
+	pending, err := s.repo.ListPendingKnowledgeDeleteByDataSource(
+		ctx, current.TenantID, current.KnowledgeBaseID, dataSourceID, externalID,
+	)
+	if err != nil || len(pending) == 0 {
+		return false, err
+	}
+	ids := make([]string, 0, len(pending))
+	bindings := make(map[string]string, len(pending))
+	for _, row := range pending {
+		ids = append(ids, row.ID)
+		bindings[row.ID] = row.KnowledgeBaseID
+	}
+	cleanupCtx := withHardDeleteKnowledgeFinalize(withKnowledgeCleanup(ctx, current.TenantID, bindings))
+	return true, s.DeleteKnowledgeList(cleanupCtx, ids)
 }
 
 // Replacement tags were inserted with the row transaction. Normal uploads keep

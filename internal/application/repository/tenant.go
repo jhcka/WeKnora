@@ -180,33 +180,6 @@ func (r *tenantRepository) AdjustStorageUsed(ctx context.Context, tenantID uint6
 	})
 }
 
-// FinalizeKnowledgeDelete commits storage accounting with clearing the retry markers.
-func (r *tenantRepository) FinalizeKnowledgeDelete(
-	ctx context.Context, tenantID uint64, ids []string, delta int64,
-) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var tenant types.Tenant
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&tenant, tenantID).Error; err != nil {
-			return err
-		}
-		tenant.StorageUsed += delta
-		if tenant.StorageUsed < 0 {
-			logger.Errorf(ctx, "tenant storage used is negative %d: %d", tenant.ID, tenant.StorageUsed)
-			tenant.StorageUsed = 0
-		}
-		if err := tx.Save(&tenant).Error; err != nil {
-			return err
-		}
-		if len(ids) == 0 {
-			return nil
-		}
-		return tx.Unscoped().Model(&types.Knowledge{}).
-			Where("tenant_id = ? AND id IN ? AND error_message = ?",
-				tenantID, ids, types.KnowledgeDeleteCleanupPending).
-			Update("error_message", "").Error
-	})
-}
-
 // BulkSetStorageQuota writes quotaBytes to storage_quota for every
 // tenant in one statement. We don't WHERE-filter (the action is
 // "apply globally"), so the affected count equals the row count of

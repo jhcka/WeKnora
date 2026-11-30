@@ -100,9 +100,6 @@ func (r *inlineImageTenantRepo) GetTenantByID(context.Context, uint64) (*types.T
 }
 
 func (*inlineImageTenantRepo) AdjustStorageUsed(context.Context, uint64, int64) error { return nil }
-func (*inlineImageTenantRepo) FinalizeKnowledgeDelete(context.Context, uint64, []string, int64) error {
-	return nil
-}
 
 type inlineImageSpanTracker struct {
 	noopSpanTracker

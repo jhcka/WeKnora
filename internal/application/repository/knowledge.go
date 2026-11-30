@@ -2,15 +2,18 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/common"
+	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var ErrKnowledgeNotFound = errors.New("knowledge not found")
@@ -28,6 +31,8 @@ func escapeLikeKeyword(keyword string) string {
 }
 
 // omitFieldsOnUpdate defines fields to omit when updating knowledge.
+// DeleteCleanupPending is also lifecycle-owned: only the delete transaction may
+// set or clear it, so stale full-row saves must not erase a retry marker.
 //
 // PendingSubtasksCount is deliberately omitted from every full-row Save:
 // it is an orchestration counter owned exclusively by the atomic helpers
@@ -41,7 +46,7 @@ func escapeLikeKeyword(keyword string) string {
 // counter jump back up and never reach zero (the "stuck
 // pending_subtasks_count / never promoted to completed" bug). Omitting
 // the column here means Save can never touch it.
-var omitFieldsOnUpdate = []string{"DeletedAt", "PendingSubtasksCount"}
+var omitFieldsOnUpdate = []string{"DeletedAt", "PendingSubtasksCount", "DeleteCleanupPending", "DeleteCleanupImageInfo"}
 
 // knowledgeRepository implements knowledge base and knowledge repository interface
 type knowledgeRepository struct {
@@ -396,9 +401,10 @@ func (r *knowledgeRepository) RestoreKnowledgeAfterDeleteFailure(
 	return r.db.WithContext(ctx).Unscoped().Model(&types.Knowledge{}).
 		Where("tenant_id = ? AND id IN ?", tenantID, ids).
 		Updates(map[string]any{
-			"deleted_at":    nil,
-			"parse_status":  types.ParseStatusFailed,
-			"error_message": message,
+			"deleted_at":             nil,
+			"parse_status":           types.ParseStatusFailed,
+			"error_message":          message,
+			"delete_cleanup_pending": false,
 		}).Error
 }
 
@@ -408,9 +414,32 @@ func (r *knowledgeRepository) MarkKnowledgeDeletePending(
 	if len(ids) == 0 {
 		return nil
 	}
-	return r.db.WithContext(ctx).Model(&types.Knowledge{}).
+	return r.db.WithContext(ctx).Unscoped().Model(&types.Knowledge{}).
 		Where("tenant_id = ? AND id IN ?", tenantID, ids).
-		Update("error_message", types.KnowledgeDeleteCleanupPending).Error
+		Update("delete_cleanup_pending", true).Error
+}
+
+func (r *knowledgeRepository) StoreKnowledgeDeleteImageInfo(
+	ctx context.Context, tenantID uint64, imageInfo []interfaces.ChunkImageInfo,
+) error {
+	byKnowledge := make(map[string][]string)
+	for _, info := range imageInfo {
+		if info.KnowledgeID != "" && info.ImageInfo != "" {
+			byKnowledge[info.KnowledgeID] = append(byKnowledge[info.KnowledgeID], info.ImageInfo)
+		}
+	}
+	for id, infos := range byKnowledge {
+		encoded, err := json.Marshal(infos)
+		if err != nil {
+			return err
+		}
+		if err := r.db.WithContext(ctx).Unscoped().Model(&types.Knowledge{}).
+			Where("tenant_id = ? AND id = ?", tenantID, id).
+			Update("delete_cleanup_image_info", string(encoded)).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *knowledgeRepository) ListKnowledgeDeletePending(
@@ -421,8 +450,74 @@ func (r *knowledgeRepository) ListKnowledgeDeletePending(
 	}
 	var knowledge []*types.Knowledge
 	err := r.db.WithContext(ctx).Unscoped().
-		Where("tenant_id = ? AND id IN ? AND deleted_at IS NOT NULL AND error_message = ?",
-			tenantID, ids, types.KnowledgeDeleteCleanupPending).
+		Where("tenant_id = ? AND id IN ? AND deleted_at IS NOT NULL AND delete_cleanup_pending = ?",
+			tenantID, ids, true).
+		Find(&knowledge).Error
+	return knowledge, err
+}
+
+func (r *knowledgeRepository) FinalizeKnowledgeDelete(
+	ctx context.Context, tenantID uint64, ids []string, hardDelete bool,
+) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var pending []types.Knowledge
+		if err := tx.Unscoped().Clauses(clause.Locking{Strength: "UPDATE"}).
+			Select("id", "storage_size").
+			Where("tenant_id = ? AND id IN ? AND delete_cleanup_pending = ?", tenantID, ids, true).
+			Find(&pending).Error; err != nil {
+			return err
+		}
+		if len(pending) == 0 {
+			return nil
+		}
+		var delta int64
+		pendingIDs := make([]string, 0, len(pending))
+		for _, knowledge := range pending {
+			delta -= knowledge.StorageSize
+			pendingIDs = append(pendingIDs, knowledge.ID)
+		}
+		var tenant types.Tenant
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&tenant, tenantID).Error; err != nil {
+			return err
+		}
+		tenant.StorageUsed += delta
+		if tenant.StorageUsed < 0 {
+			logger.Errorf(ctx, "tenant storage used is negative %d: %d", tenant.ID, tenant.StorageUsed)
+			tenant.StorageUsed = 0
+		}
+		if err := tx.Save(&tenant).Error; err != nil {
+			return err
+		}
+		pendingRows := tx.Unscoped().Model(&types.Knowledge{}).
+			Where("tenant_id = ? AND id IN ? AND delete_cleanup_pending = ?", tenantID, pendingIDs, true)
+		if hardDelete {
+			result := pendingRows.Delete(&types.Knowledge{})
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != int64(len(pendingIDs)) {
+				return fmt.Errorf("hard delete finalized knowledge: expected %d rows, deleted %d", len(pendingIDs), result.RowsAffected)
+			}
+			return nil
+		}
+		return pendingRows.Updates(map[string]any{
+			"delete_cleanup_pending":    false,
+			"delete_cleanup_image_info": "",
+		}).Error
+	})
+}
+
+func (r *knowledgeRepository) ListPendingKnowledgeDeleteByDataSource(
+	ctx context.Context, tenantID uint64, kbID, dataSourceID, externalID string,
+) ([]*types.Knowledge, error) {
+	var knowledge []*types.Knowledge
+	err := r.db.WithContext(ctx).Unscoped().
+		Where("tenant_id = ? AND knowledge_base_id = ? AND deleted_at IS NOT NULL AND delete_cleanup_pending = ?",
+			tenantID, kbID, true).
+		Where("metadata->>'datasource_id' = ? AND metadata->>'external_id' = ?", dataSourceID, externalID).
 		Find(&knowledge).Error
 	return knowledge, err
 }

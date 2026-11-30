@@ -448,6 +448,7 @@ type KnowledgeListDeletePayload struct {
 	TracingContext
 	TenantID        uint64        `json:"tenant_id"`
 	KnowledgeIDs    []string      `json:"knowledge_ids"`
+	HardDelete      bool          `json:"hard_delete,omitempty"`
 	Initiator       TaskInitiator `json:"initiator,omitempty"`
 	KnowledgeBaseID string        `json:"knowledge_base_id,omitempty"`
 	Language        string        `json:"language,omitempty"`

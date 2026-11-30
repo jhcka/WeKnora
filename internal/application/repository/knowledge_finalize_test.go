@@ -51,7 +51,9 @@ CREATE TABLE IF NOT EXISTS knowledges (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     processed_at DATETIME,
     error_message TEXT,
-    deleted_at DATETIME
+    deleted_at DATETIME,
+    delete_cleanup_pending BOOLEAN NOT NULL DEFAULT FALSE,
+    delete_cleanup_image_info TEXT NOT NULL DEFAULT ''
 );
 `
 

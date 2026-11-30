@@ -47,6 +47,7 @@ type documentKnowledgeSpy struct {
 	interfaces.KnowledgeRepository
 	writes     int
 	restoreErr error
+	tenantSpy  *documentTenantSpy
 }
 
 func (r *documentKnowledgeSpy) RestoreKnowledgeAfterDeleteFailure(
@@ -73,10 +74,27 @@ func (r *documentKnowledgeSpy) DeleteKnowledgeList(ctx context.Context, tenant u
 	return r.KnowledgeRepository.DeleteKnowledgeList(ctx, tenant, ids)
 }
 
+func (r *documentKnowledgeSpy) FinalizeKnowledgeDelete(ctx context.Context, tenant uint64, ids []string, hardDelete bool) error {
+	pending, err := r.KnowledgeRepository.ListKnowledgeDeletePending(ctx, tenant, ids)
+	if err != nil {
+		return err
+	}
+	var delta int64
+	for _, knowledge := range pending {
+		delta -= knowledge.StorageSize
+	}
+	if err := r.KnowledgeRepository.FinalizeKnowledgeDelete(ctx, tenant, ids, hardDelete); err != nil {
+		return err
+	}
+	r.tenantSpy.adjustments = append(r.tenantSpy.adjustments, delta)
+	return nil
+}
+
 type documentChunkSpy struct {
 	interfaces.ChunkRepository
-	writes   int
-	imageErr error
+	writes               int
+	imageErr             error
+	deleteByKnowledgeErr error
 }
 
 func (r *documentChunkSpy) CreateChunks(ctx context.Context, chunks []*types.Chunk) error {
@@ -106,6 +124,9 @@ func (r *documentChunkSpy) DeleteChunk(ctx context.Context, tenant uint64, id st
 
 func (r *documentChunkSpy) DeleteByKnowledgeList(ctx context.Context, tenant uint64, ids []string) error {
 	r.writes++
+	if r.deleteByKnowledgeErr != nil {
+		return r.deleteByKnowledgeErr
+	}
 	return r.ChunkRepository.DeleteByKnowledgeList(ctx, tenant, ids)
 }
 
@@ -157,14 +178,6 @@ func (r *documentTenantSpy) GetTenantByID(_ context.Context, id uint64) (*types.
 
 func (r *documentTenantSpy) AdjustStorageUsed(ctx context.Context, tenant uint64, delta int64) error {
 	if err := r.TenantRepository.AdjustStorageUsed(ctx, tenant, delta); err != nil {
-		return err
-	}
-	r.adjustments = append(r.adjustments, delta)
-	return nil
-}
-
-func (r *documentTenantSpy) FinalizeKnowledgeDelete(ctx context.Context, tenant uint64, ids []string, delta int64) error {
-	if err := r.TenantRepository.FinalizeKnowledgeDelete(ctx, tenant, ids, delta); err != nil {
 		return err
 	}
 	r.adjustments = append(r.adjustments, delta)
@@ -273,6 +286,7 @@ func newDocumentWriteFixture(t *testing.T) *documentWriteFixture {
 	require.NoError(t, db.Create(&types.KnowledgeTag{ID: "tag", TenantID: 7, KnowledgeBaseID: "kb", Name: "tag"}).Error)
 	graph, files := &documentGraphSpy{}, &documentFileSpy{}
 	tenants := &documentTenantSpy{TenantRepository: repository.NewTenantRepository(db)}
+	repo.tenantSpy = tenants
 	chunks := &chunkService{chunkRepository: chunkRepo, knowledgeRepo: repo, kbRepository: documentKBRepo{lookup: kbs}}
 	svc := &knowledgeService{
 		repo:         repo,
@@ -519,7 +533,8 @@ func TestDeleteTaskRetriesAfterPartialCleanupAndAlreadyDeletedRows(t *testing.T)
 	require.NotErrorIs(t, err, asynq.SkipRetry)
 	row, err := f.repo.GetKnowledgeByID(f.ctx, 7, "doc")
 	require.NoError(t, err)
-	require.Equal(t, types.ParseStatusDeleting, row.ParseStatus)
+	require.Equal(t, types.ParseStatusFailed, row.ParseStatus)
+	require.Contains(t, row.ErrorMessage, "graph unavailable")
 	require.Empty(t, f.files.deleted)
 	require.Empty(t, f.tenants.adjustments)
 	f.graph.err = nil
@@ -718,6 +733,54 @@ func TestKnowledgeDeleteRestoresOnlyCopiesThatFailedPhysicalCleanup(t *testing.T
 		"retry must finish the failed copy and release its storage exactly once")
 }
 
+func TestKnowledgeDeleteRetainsImageManifestAcrossSourceFileRetry(t *testing.T) {
+	f := newDocumentWriteFixture(t)
+	require.NoError(t, f.db.Model(&types.Knowledge{}).Where("id = ?", "doc").
+		Update("file_path", "local://source-file").Error)
+	require.NoError(t, f.db.Model(&types.Chunk{}).Where("id = ?", "chunk").
+		Update("image_info", `[{"url":"local://legacy-image"}]`).Error)
+	f.files.deleteErr = errors.New("source file unavailable")
+	require.ErrorContains(t, f.svc.DeleteKnowledge(f.ctx, "doc"), "source file unavailable")
+	row, err := f.repo.GetKnowledgeByID(f.ctx, 7, "doc")
+	require.NoError(t, err)
+	require.Equal(t, types.ParseStatusFailed, row.ParseStatus)
+	require.NotEmpty(t, row.DeleteCleanupImageInfo, "restoring the visible source preserves its cleanup manifest")
+
+	f.files.deleteErr = nil
+	require.NoError(t, f.svc.DeleteKnowledge(f.ctx, "doc"))
+	require.Contains(t, f.files.deleted, "local://legacy-image",
+		"retry deletes the legacy image even after its source chunk was removed")
+}
+
+func TestKnowledgeBatchFileFailureDoesNotDeleteRestoredDocumentImages(t *testing.T) {
+	f := newDocumentWriteFixture(t)
+	first := &types.Knowledge{
+		ID: "doc-failed", TenantID: 7, KnowledgeBaseID: "kb", Title: "failed",
+		Type: types.KnowledgeTypeManual, ParseStatus: types.ManualKnowledgeStatusDraft, FilePath: "local://failed-source",
+	}
+	second := &types.Knowledge{
+		ID: "doc-complete", TenantID: 7, KnowledgeBaseID: "kb", Title: "complete",
+		Type: types.KnowledgeTypeManual, ParseStatus: types.ManualKnowledgeStatusDraft, FilePath: "local://complete-source",
+	}
+	require.NoError(t, f.db.Create(first).Error)
+	require.NoError(t, f.db.Create(second).Error)
+	require.NoError(t, f.db.Create(&types.Chunk{ID: "failed-image", TenantID: 7, KnowledgeBaseID: "kb",
+		KnowledgeID: first.ID, ImageInfo: `[{"url":"local://failed-image"}]`}).Error)
+	require.NoError(t, f.db.Create(&types.Chunk{ID: "complete-image", TenantID: 7, KnowledgeBaseID: "kb",
+		KnowledgeID: second.ID, ImageInfo: `[{"url":"local://complete-image"}]`}).Error)
+	f.files.deleteErrs = map[string]error{"local://failed-source": errors.New("source file unavailable")}
+
+	err := f.svc.DeleteKnowledgeList(f.ctx, []string{first.ID, second.ID})
+	require.ErrorContains(t, err, "source file unavailable")
+	require.Contains(t, f.files.deleted, "local://complete-image")
+	require.NotContains(t, f.files.deleted, "local://failed-image",
+		"an image owned by a restored document must remain until its retry succeeds")
+
+	f.files.deleteErrs = nil
+	require.NoError(t, f.svc.DeleteKnowledgeList(f.ctx, []string{first.ID}))
+	require.Contains(t, f.files.deleted, "local://failed-image")
+}
+
 func TestKnowledgeDeleteRetryFindsTombstoneWhenFailureRestoreFails(t *testing.T) {
 	f := newDocumentWriteFixture(t)
 	require.NoError(t, f.db.Model(&types.Knowledge{}).Where("id = ?", "doc").Updates(map[string]any{
@@ -728,6 +791,9 @@ func TestKnowledgeDeleteRetryFindsTombstoneWhenFailureRestoreFails(t *testing.T)
 	err := f.svc.DeleteKnowledge(f.ctx, "doc")
 	require.ErrorContains(t, err, f.files.deleteErr.Error())
 	require.ErrorContains(t, err, f.repo.restoreErr.Error())
+	pending, pendingErr := f.repo.ListKnowledgeDeletePending(f.ctx, 7, []string{"doc"})
+	require.NoError(t, pendingErr)
+	require.Len(t, pending, 1, "failed restoration must leave a retryable tombstone")
 
 	f.files.deleteErr = nil
 	f.repo.restoreErr = nil
@@ -735,9 +801,8 @@ func TestKnowledgeDeleteRetryFindsTombstoneWhenFailureRestoreFails(t *testing.T)
 	require.Equal(t, []int64{-5}, f.tenants.adjustments,
 		"resuming a tombstone must finish storage accounting exactly once")
 	var deleted types.Knowledge
-	require.NoError(t, f.db.Unscoped().Where("id = ?", "doc").First(&deleted).Error)
-	require.True(t, deleted.DeletedAt.Valid)
-	require.Empty(t, deleted.ErrorMessage, "finalization clears the durable retry marker")
+	require.Error(t, f.db.Unscoped().Where("id = ?", "doc").First(&deleted).Error,
+		"a completed tombstone retry physically removes the retired row")
 	var tenant types.Tenant
 	require.NoError(t, f.db.First(&tenant, "id = ?", 7).Error)
 	require.EqualValues(t, 95, tenant.StorageUsed)

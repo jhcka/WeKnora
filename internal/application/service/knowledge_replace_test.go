@@ -86,10 +86,12 @@ func (r *replaceFileRepo) apply(values map[string]interface{}) {
 
 type replaceFileStore struct {
 	interfaces.FileService
-	saveErr error
-	saved   int
-	deleted []string
-	events  *[]string
+	saveErr    error
+	deleteErr  error
+	deleteErrs map[string]error
+	saved      int
+	deleted    []string
+	events     *[]string
 }
 
 func (f *replaceFileStore) SaveFile(context.Context, *multipart.FileHeader, uint64, string) (string, error) {
@@ -104,7 +106,10 @@ func (f *replaceFileStore) SaveFile(context.Context, *multipart.FileHeader, uint
 func (f *replaceFileStore) DeleteFile(_ context.Context, filePath string) error {
 	f.deleted = append(f.deleted, filePath)
 	*f.events = append(*f.events, "delete:"+filePath)
-	return nil
+	if err := f.deleteErrs[filePath]; err != nil {
+		return err
+	}
+	return f.deleteErr
 }
 
 type replaceFileEnqueuer struct {
@@ -126,11 +131,17 @@ func (e *replaceFileEnqueuer) Enqueue(task *asynq.Task, _ ...asynq.Option) (*asy
 	return &asynq.TaskInfo{ID: "task-1", Queue: types.QueueDefault}, nil
 }
 
-type replaceFileChunks struct{ interfaces.ChunkRepository }
+type replaceFileChunks struct {
+	interfaces.ChunkRepository
+	imageInfo func() []interfaces.ChunkImageInfo
+}
 
-func (replaceFileChunks) ListImageInfoByKnowledgeIDs(
+func (r replaceFileChunks) ListImageInfoByKnowledgeIDs(
 	context.Context, uint64, []string,
 ) ([]interfaces.ChunkImageInfo, error) {
+	if r.imageInfo != nil {
+		return r.imageInfo(), nil
+	}
 	return nil, nil
 }
 

@@ -50,6 +50,7 @@ type sweepFakeKS struct {
 	deleted            []string
 	createErr          error            // if set, CreateKnowledgeFromFile returns it after logging
 	deleteErr          error            // if set, DeleteKnowledge returns it after logging
+	deleteListErr      error            // if set, batched subtree deletion fails
 	createURLKnowledge *types.Knowledge // if set, CreateKnowledgeFromURL returns it
 }
 
@@ -75,7 +76,7 @@ func (k *sweepFakeKS) DeleteKnowledgeList(ctx context.Context, ids []string) err
 		k.events = append(k.events, "delete:"+id)
 		k.deleted = append(k.deleted, id)
 	}
-	return nil
+	return k.deleteListErr
 }
 
 func (k *sweepFakeKS) CreateKnowledgeFromFile(
@@ -180,6 +181,29 @@ func TestIngestItem_ReplacesSubtreeSweepsOnDuplicateParent(t *testing.T) {
 	}
 	if len(ks.deleted) != 1 || ks.deleted[0] != "stale-child-1" {
 		t.Fatalf("dup parent must still sweep stale children, deleted = %+v", ks.deleted)
+	}
+}
+
+func TestIngestItem_DuplicateParentSurfacesSubtreeCleanupFailure(t *testing.T) {
+	repo := &sweepFakeRepo{prefixReturn: []*types.Knowledge{
+		childWithExternalID("stale-child-1", "nt-parent#file#1", "ds-1"),
+	}}
+	cleanupErr := errors.New("stale child cleanup unavailable")
+	ks := &sweepFakeKS{
+		repo:          repo,
+		createErr:     types.NewDuplicateFileError(childWithExternalID("existing-parent", "nt-parent", "ds-1")),
+		deleteListErr: cleanupErr,
+	}
+	s := &DataSourceService{knowledgeService: ks}
+	_, err := s.ingestItem(context.Background(),
+		&types.DataSource{ID: "ds-1", TenantID: 7, KnowledgeBaseID: "kb-1"},
+		&types.FetchedItem{ExternalID: "nt-parent", Content: []byte("# hello"), FileName: "parent.md", ReplacesSubtree: true}, nil)
+	var duplicate *types.DuplicateKnowledgeError
+	if errors.As(err, &duplicate) {
+		t.Fatalf("subtree failure must not be classified as a harmless duplicate: %v", err)
+	}
+	if !errors.Is(err, cleanupErr) {
+		t.Fatalf("want subtree cleanup error %v, got %v", cleanupErr, err)
 	}
 }
 

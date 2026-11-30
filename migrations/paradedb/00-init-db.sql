@@ -99,7 +99,9 @@ CREATE TABLE IF NOT EXISTS knowledges (
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     processed_at TIMESTAMP WITH TIME ZONE,
     error_message TEXT,
-    deleted_at TIMESTAMP WITH TIME ZONE
+    deleted_at TIMESTAMP WITH TIME ZONE,
+    delete_cleanup_pending BOOLEAN NOT NULL DEFAULT FALSE,
+    delete_cleanup_image_info TEXT NOT NULL DEFAULT ''
 );
 
 -- Add indexes for knowledge

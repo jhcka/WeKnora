@@ -1131,16 +1131,43 @@ func (s *DataSourceService) applyFetchedItem(
 			return false, nil
 		}
 		if existing == nil {
+			// An earlier deletion can leave a retryable tombstone when external
+			// cleanup fails. Finish that exact datasource identity before treating
+			// the source item as already absent.
+			if lifecycle, ok := s.knowledgeService.(datasourceDeleteLifecycle); ok {
+				if _, retryErr := lifecycle.RetryPendingDataSourceDeletes(ctx,
+					&types.Knowledge{TenantID: ds.TenantID, KnowledgeBaseID: ds.KnowledgeBaseID}, ds.ID, item.ExternalID); retryErr != nil {
+					result.Failed++
+					result.DeletionFailed++
+					recordSyncError(result, types.SyncItemError{Title: item.Title, Code: "deletion_failed", Message: "Pending deletion cleanup failed; see server logs"})
+					return false, nil
+				}
+			}
 			// Deletion is idempotent: the source item may already have been
 			// removed manually or by an earlier sync.
-			s.sweepStaleSubtree(ctx, ds, item)
+			if err := s.sweepStaleSubtree(ctx, ds, item); err != nil {
+				result.Failed++
+				result.DeletionFailed++
+				recordSyncError(result, types.SyncItemError{Title: item.Title, Code: "deletion_failed", Message: "Stale attachment cleanup failed; see server logs"})
+				return false, nil
+			}
 			result.Skipped++
 			if selectedDeleted {
 				recordSyncDeletedItem(result, ds, nil, item)
 			}
 			return false, nil
 		}
-		if deleteErr := s.knowledgeService.DeleteKnowledge(ctx, existing.ID); deleteErr != nil {
+		lifecycle, nativeFinalization := s.knowledgeService.(datasourceDeleteLifecycle)
+		var deleteErr error
+		if nativeFinalization {
+			deleteErr = lifecycle.DeleteKnowledgeForDataSource(ctx, existing.ID)
+		} else {
+			deleteErr = s.knowledgeService.DeleteKnowledge(ctx, existing.ID)
+		}
+		if deleteErr != nil {
+			if nativeFinalization {
+				_ = lifecycle.EnqueueRetiredKnowledgeDeleteRetry(withHardDeleteKnowledgeFinalize(ctx), existing)
+			}
 			// The cursor is already past this item, so a failed deletion normally
 			// retries only on a later full sync. Counted separately so the
 			// sync-log message can warn the operator about this gap.
@@ -1155,19 +1182,21 @@ func (s *DataSourceService) applyFetchedItem(
 			})
 			return false, nil
 		}
-		if herr := repo.HardDeleteKnowledge(ctx, ds.TenantID, existing.ID); herr != nil {
+		if !nativeFinalization {
+			if herr := repo.HardDeleteKnowledge(ctx, ds.TenantID, existing.ID); herr != nil {
+				result.Failed++
+				result.DeletionFailed++
+				logger.Errorf(ctx, "failed to hard-delete knowledge %s for external_id=%s (ds=%s): %v", existing.ID, item.ExternalID, ds.ID, herr)
+				recordSyncError(result, types.SyncItemError{Title: item.Title, Code: "deletion_failed", Message: "Deletion failed; see server logs"})
+				return false, nil
+			}
+		}
+		if err := s.sweepStaleSubtree(ctx, ds, item); err != nil {
 			result.Failed++
 			result.DeletionFailed++
-			logger.Errorf(ctx, "failed to hard-delete knowledge %s for external_id=%s (ds=%s): %v",
-				existing.ID, item.ExternalID, ds.ID, herr)
-			recordSyncError(result, types.SyncItemError{
-				Title:   item.Title,
-				Code:    "deletion_failed",
-				Message: "Deletion failed; see server logs",
-			})
+			recordSyncError(result, types.SyncItemError{Title: item.Title, Code: "deletion_failed", Message: "Stale attachment cleanup failed; see server logs"})
 			return false, nil
 		}
-		s.sweepStaleSubtree(ctx, ds, item)
 		result.Deleted++
 		recordSyncDeletedItem(result, ds, existing, item)
 		return false, nil
@@ -1905,7 +1934,9 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 				ctx, existing.ID, item, metadata, tagIDs, channel)
 			var dupErr *types.DuplicateKnowledgeError
 			if err == nil || (errors.As(err, &dupErr) && dupIsSameNode(dupErr, item)) {
-				s.sweepStaleSubtree(ctx, ds, item)
+				if sweepErr := s.sweepStaleSubtree(ctx, ds, item); sweepErr != nil {
+					return false, sweepErr
+				}
 			}
 			return err == nil, err
 		}
@@ -1936,11 +1967,15 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 				// Identical content is already present in the KB under THIS node's
 				// own external_id, so the parent effectively exists — reconcile the
 				// subtree so children removed from the doc do not linger.
-				s.sweepStaleSubtree(ctx, ds, item)
+				if sweepErr := s.sweepStaleSubtree(ctx, ds, item); sweepErr != nil {
+					return isUpdate, sweepErr
+				}
 			}
 			return isUpdate, err
 		}
-		s.sweepStaleSubtree(ctx, ds, item)
+		if sweepErr := s.sweepStaleSubtree(ctx, ds, item); sweepErr != nil {
+			return isUpdate, sweepErr
+		}
 		return isUpdate, nil
 	}
 
@@ -1964,7 +1999,9 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 				// Identical content is already present in the KB under THIS node's
 				// own external_id, so the parent effectively exists — reconcile the
 				// subtree so children removed from the doc do not linger.
-				s.sweepStaleSubtree(ctx, ds, item)
+				if sweepErr := s.sweepStaleSubtree(ctx, ds, item); sweepErr != nil {
+					return isUpdate, sweepErr
+				}
 			}
 			return isUpdate, err
 		}
@@ -1987,7 +2024,9 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 				return isUpdate, fmt.Errorf("attach datasource metadata: %w", uErr)
 			}
 		}
-		s.sweepStaleSubtree(ctx, ds, item)
+		if sweepErr := s.sweepStaleSubtree(ctx, ds, item); sweepErr != nil {
+			return isUpdate, sweepErr
+		}
 		return isUpdate, nil
 	}
 
@@ -2021,18 +2060,18 @@ func dupIsSameNode(dupErr *types.DuplicateKnowledgeError, item *types.FetchedIte
 // attachment never loses its previously-synced good copy. The "<id>#" prefix
 // never matches the parent's own "<id>" external_id, so the parent is never
 // self-swept.
-func (s *DataSourceService) sweepStaleSubtree(ctx context.Context, ds *types.DataSource, item *types.FetchedItem) {
+func (s *DataSourceService) sweepStaleSubtree(ctx context.Context, ds *types.DataSource, item *types.FetchedItem) error {
 	if !item.ReplacesSubtree || item.ExternalID == "" {
-		return
+		return nil
 	}
 	repo := s.knowledgeService.GetRepository()
 	children, err := repo.FindByMetadataKeyPrefix(ctx, ds.TenantID, ds.KnowledgeBaseID, "external_id", types.SubtreeChildPrefix(item.ExternalID))
 	if err != nil {
 		logger.Warnf(ctx, "failed to list subtree of external_id=%s: %v", item.ExternalID, err)
-		return
+		return err
 	}
 	if len(children) == 0 {
-		return
+		return nil
 	}
 	ids := make([]string, 0, len(children))
 	for _, child := range children {
@@ -2055,17 +2094,38 @@ func (s *DataSourceService) sweepStaleSubtree(ctx context.Context, ds *types.Dat
 		ids = append(ids, child.ID)
 	}
 	if len(ids) == 0 {
-		return
+		return nil
 	}
 	// Batch the deletion so a node whose attachment set shrank from N pays one
 	// round of the delete fan-out rather than N sequential ones.
-	if derr := s.knowledgeService.DeleteKnowledgeList(ctx, ids); derr != nil {
+	lifecycle, nativeFinalization := s.knowledgeService.(datasourceDeleteLifecycle)
+	var deleteErr error
+	if nativeFinalization {
+		deleteErr = lifecycle.DeleteKnowledgeListForDataSource(ctx, ids)
+	} else {
+		deleteErr = s.knowledgeService.DeleteKnowledgeList(ctx, ids)
+	}
+	if derr := deleteErr; derr != nil {
 		logger.Warnf(ctx, "failed to delete %d stale sub-item(s) of external_id=%s: %v",
 			len(ids), item.ExternalID, derr)
-	} else if herr := repo.HardDeleteKnowledgeList(ctx, ds.TenantID, ids); herr != nil {
-		logger.Warnf(ctx, "failed to hard-delete %d stale sub-item(s) of external_id=%s: %v",
-			len(ids), item.ExternalID, herr)
+		var retryErr error
+		if nativeFinalization {
+			for _, child := range children {
+				if child.GetMetadata()["datasource_id"] == ds.ID && !slices.Contains(item.SubtreeKeep, child.GetMetadata()["external_id"]) {
+					retryErr = errors.Join(retryErr, lifecycle.EnqueueRetiredKnowledgeDeleteRetry(withHardDeleteKnowledgeFinalize(ctx), child))
+				}
+			}
+		} else if !nativeFinalization {
+			logger.Warnf(ctx, "stale sub-item deletion failed before transactional finalization; rows remain for retry")
+		}
+		return errors.Join(derr, retryErr)
+	} else if !nativeFinalization {
+		if herr := s.knowledgeService.GetRepository().HardDeleteKnowledgeList(ctx, ds.TenantID, ids); herr != nil {
+			logger.Warnf(ctx, "failed to hard-delete %d stale sub-item(s) of external_id=%s: %v", len(ids), item.ExternalID, herr)
+			return herr
+		}
 	}
+	return nil
 }
 
 // bytesToFileHeader wraps a []byte into a *multipart.FileHeader so it can be

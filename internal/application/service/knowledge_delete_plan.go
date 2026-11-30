@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 
 	"github.com/Tencent/WeKnora/internal/application/access"
 	apperrors "github.com/Tencent/WeKnora/internal/errors"
@@ -10,6 +12,11 @@ import (
 )
 
 type knowledgeCleanupKey struct{}
+type hardDeleteKnowledgeFinalizeKey struct{}
+
+func withHardDeleteKnowledgeFinalize(ctx context.Context) context.Context {
+	return context.WithValue(ctx, hardDeleteKnowledgeFinalizeKey{}, true)
+}
 
 // Cleanup continues a previously admitted operation on exact persisted
 // references. It never grants general KB write access to a session owner.
@@ -73,14 +80,15 @@ func deleteReferencedKnowledge(
 
 type knowledgeDeletePlan struct {
 	// A datasource replacement already soft-deleted the old row atomically.
-	rowsDeleted       bool
-	ctx               context.Context
-	ids               []string
-	knowledge         []*types.Knowledge
-	kbs               map[string]*types.KnowledgeBase
-	files             map[string]interfaces.FileService
-	imageInfo         []interfaces.ChunkImageInfo
-	pendingCleanupIDs []string
+	rowsDeleted          bool
+	hardDeleteOnFinalize bool
+	ctx                  context.Context
+	ids                  []string
+	knowledge            []*types.Knowledge
+	kbs                  map[string]*types.KnowledgeBase
+	files                map[string]interfaces.FileService
+	imageInfo            []interfaces.ChunkImageInfo
+	pendingCleanupIDs    []string
 }
 
 func (s *knowledgeService) planKnowledgeDelete(ctx context.Context, ids []string) (*knowledgeDeletePlan, error) {
@@ -89,9 +97,10 @@ func (s *knowledgeService) planKnowledgeDelete(ctx context.Context, ids []string
 		return nil, err
 	}
 	plan := &knowledgeDeletePlan{
-		ctx:   ctx,
-		kbs:   make(map[string]*types.KnowledgeBase),
-		files: make(map[string]interfaces.FileService),
+		ctx:                  ctx,
+		kbs:                  make(map[string]*types.KnowledgeBase),
+		files:                make(map[string]interfaces.FileService),
+		hardDeleteOnFinalize: ctx.Value(hardDeleteKnowledgeFinalizeKey{}) == true,
 	}
 	if len(ids) == 0 {
 		return plan, nil
@@ -185,6 +194,21 @@ func (s *knowledgeService) planKnowledgeDelete(ctx context.Context, ids []string
 	plan.imageInfo, err = s.chunkRepo.ListImageInfoByKnowledgeIDs(ctx, tenant, plan.ids)
 	if err != nil {
 		return nil, err
+	}
+	for _, row := range plan.knowledge {
+		if row == nil || row.DeleteCleanupImageInfo == "" {
+			continue
+		}
+		var infos []string
+		if err := json.Unmarshal([]byte(row.DeleteCleanupImageInfo), &infos); err != nil {
+			return nil, fmt.Errorf("decode pending image cleanup for knowledge %s: %w", row.ID, err)
+		}
+		for _, imageInfo := range infos {
+			plan.imageInfo = append(plan.imageInfo, interfaces.ChunkImageInfo{
+				KnowledgeID: row.ID,
+				ImageInfo:   imageInfo,
+			})
+		}
 	}
 	return plan, nil
 }

@@ -43,8 +43,6 @@ const (
 
 // Knowledge parse status constants
 const (
-	// KnowledgeDeleteCleanupPending marks a soft-deleted row with unfinished deletion finalization.
-	KnowledgeDeleteCleanupPending = "__weknora_delete_cleanup_pending__"
 	// ParseStatusPending indicates the knowledge is waiting to be processed
 	ParseStatusPending = "pending"
 	// ParseStatusProcessing indicates the knowledge is being processed
@@ -241,6 +239,10 @@ type Knowledge struct {
 	ErrorMessage string `json:"error_message" extensions:"x-agent"`
 	// Deletion time of the knowledge
 	DeletedAt gorm.DeletedAt `json:"deleted_at"         gorm:"index"`
+	// DeleteCleanupPending marks a soft-deleted row with unfinished deletion finalization.
+	DeleteCleanupPending bool `json:"-" gorm:"not null;default:false"`
+	// DeleteCleanupImageInfo preserves extracted-image URLs across chunk deletion retries.
+	DeleteCleanupImageInfo string `json:"-" gorm:"type:text"`
 	// Knowledge base name (not stored in database, populated on query)
 	KnowledgeBaseName string `json:"knowledge_base_name" gorm:"-" extensions:"x-agent"`
 	// Most recent processing progress (row or span write) for an in-flight
