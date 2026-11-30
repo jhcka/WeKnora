@@ -64,6 +64,11 @@ func (r *chunkIndexWindowTenantRepo) AdjustStorageUsed(_ context.Context, _ uint
 	return nil
 }
 
+func (r *chunkIndexWindowTenantRepo) FinalizeKnowledgeDelete(_ context.Context, _ uint64, _ []string, delta int64) error {
+	r.adjusted += delta
+	return nil
+}
+
 func chunkIndexWindowFixture(ctx context.Context, count int) (
 	context.Context, *knowledgeService, *types.KnowledgeBase, *types.Knowledge,
 	[]types.ParsedChunk, *chunkIndexWindowEngine, *chunkIndexWindowTenantRepo,

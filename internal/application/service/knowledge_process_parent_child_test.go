@@ -139,6 +139,10 @@ func (parentChildTenantRepo) AdjustStorageUsed(context.Context, uint64, int64) e
 	return nil
 }
 
+func (parentChildTenantRepo) FinalizeKnowledgeDelete(context.Context, uint64, []string, int64) error {
+	return nil
+}
+
 type parentChildTaskEnqueuer struct{}
 
 func (parentChildTaskEnqueuer) Enqueue(*asynq.Task, ...asynq.Option) (*asynq.TaskInfo, error) {

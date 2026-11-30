@@ -402,6 +402,31 @@ func (r *knowledgeRepository) RestoreKnowledgeAfterDeleteFailure(
 		}).Error
 }
 
+func (r *knowledgeRepository) MarkKnowledgeDeletePending(
+	ctx context.Context, tenantID uint64, ids []string,
+) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return r.db.WithContext(ctx).Model(&types.Knowledge{}).
+		Where("tenant_id = ? AND id IN ?", tenantID, ids).
+		Update("error_message", types.KnowledgeDeleteCleanupPending).Error
+}
+
+func (r *knowledgeRepository) ListKnowledgeDeletePending(
+	ctx context.Context, tenantID uint64, ids []string,
+) ([]*types.Knowledge, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var knowledge []*types.Knowledge
+	err := r.db.WithContext(ctx).Unscoped().
+		Where("tenant_id = ? AND id IN ? AND deleted_at IS NOT NULL AND error_message = ?",
+			tenantID, ids, types.KnowledgeDeleteCleanupPending).
+		Find(&knowledge).Error
+	return knowledge, err
+}
+
 // GetKnowledgeBatch gets knowledge in batch
 func (r *knowledgeRepository) GetKnowledgeBatch(
 	ctx context.Context, tenantID uint64, ids []string,

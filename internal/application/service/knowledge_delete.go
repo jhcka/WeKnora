@@ -472,7 +472,112 @@ func (s *knowledgeService) DeleteKnowledgeList(ctx context.Context, ids []string
 	if err != nil {
 		return err
 	}
+	if len(plan.pendingCleanupIDs) > 0 {
+		pendingSet := make(map[string]struct{}, len(plan.pendingCleanupIDs))
+		for _, id := range plan.pendingCleanupIDs {
+			pendingSet[id] = struct{}{}
+		}
+		var activePlan, pendingPlan knowledgeDeletePlan
+		activePlan.ctx, pendingPlan.ctx = plan.ctx, plan.ctx
+		activePlan.kbs, pendingPlan.kbs = plan.kbs, plan.kbs
+		activePlan.files, pendingPlan.files = plan.files, plan.files
+		for _, knowledge := range plan.knowledge {
+			if _, pending := pendingSet[knowledge.ID]; pending {
+				pendingPlan.ids = append(pendingPlan.ids, knowledge.ID)
+				pendingPlan.knowledge = append(pendingPlan.knowledge, knowledge)
+				continue
+			}
+			activePlan.ids = append(activePlan.ids, knowledge.ID)
+			activePlan.knowledge = append(activePlan.knowledge, knowledge)
+		}
+		for _, info := range plan.imageInfo {
+			if _, pending := pendingSet[info.KnowledgeID]; !pending {
+				activePlan.imageInfo = append(activePlan.imageInfo, info)
+			}
+		}
+		var activeErr error
+		if len(activePlan.ids) > 0 {
+			activeErr = s.executeKnowledgeDelete(&activePlan, false)
+		}
+		pendingErr := s.executePendingKnowledgeDelete(&pendingPlan, false)
+		return errors.Join(activeErr, pendingErr)
+	}
 	return s.executeKnowledgeDelete(plan, false)
+}
+
+func (s *knowledgeService) executePendingKnowledgeDelete(plan *knowledgeDeletePlan, single bool) error {
+	if len(plan.ids) == 0 {
+		return nil
+	}
+	ctx := plan.ctx
+	tenantInfo, _ := types.TenantInfoFromContext(ctx)
+	var fileErr error
+	var failedIDs []string
+	for _, knowledge := range plan.knowledge {
+		if knowledge.FilePath == "" {
+			continue
+		}
+		fileSvc := plan.files[knowledge.KnowledgeBaseID]
+		if fileSvc == nil {
+			fileErr = errors.Join(fileErr, fmt.Errorf("no file service for knowledge %s", knowledge.ID))
+			failedIDs = append(failedIDs, knowledge.ID)
+			continue
+		}
+		if err := fileSvc.DeleteFile(ctx, knowledge.FilePath); err != nil {
+			fileErr = errors.Join(fileErr, fmt.Errorf("delete imported copy for knowledge %s: %w", knowledge.ID, err))
+			failedIDs = append(failedIDs, knowledge.ID)
+		}
+	}
+	var resultErr error
+	if fileErr != nil {
+		resultErr = errors.Join(fileErr, s.repo.RestoreKnowledgeAfterDeleteFailure(
+			ctx, tenantInfo.ID, failedIDs, fileErr.Error(),
+		))
+	}
+	failed := make(map[string]struct{}, len(failedIDs))
+	for _, id := range failedIDs {
+		failed[id] = struct{}{}
+	}
+	var completed []*types.Knowledge
+	var completedIDs []string
+	byKB := make(map[string][]string)
+	for _, knowledge := range plan.knowledge {
+		if _, copyFailed := failed[knowledge.ID]; copyFailed {
+			continue
+		}
+		completed = append(completed, knowledge)
+		completedIDs = append(completedIDs, knowledge.ID)
+		byKB[knowledge.KnowledgeBaseID] = append(byKB[knowledge.KnowledgeBaseID], knowledge.ID)
+	}
+	if len(completed) == 0 {
+		return resultErr
+	}
+	var storageAdjust int64
+	for _, knowledge := range completed {
+		storageAdjust -= knowledge.StorageSize
+	}
+	for kbID, ids := range byKB {
+		urls := mergeKnowledgeReleaseURLs(ctx, s.resourceCatalog, ids, nil)
+		if fileSvc := plan.files[kbID]; fileSvc != nil {
+			deleteExtractedImages(ctx, fileSvc, knowledgeResourceOwners(s.resourceCatalog, ids...), urls)
+		}
+	}
+	if err := s.tenantRepo.FinalizeKnowledgeDelete(ctx, tenantInfo.ID, completedIDs, storageAdjust); err != nil {
+		return errors.Join(resultErr, err)
+	}
+	for kbID, ids := range byKB {
+		_ = requestKnowledgeBaseProfileRefresh(ctx, s.task, plan.kbs[kbID], false)
+		if single && len(ids) == 1 {
+			knowledge := completed[0]
+			recordKBActivity(ctx, s.audit, tenantInfo.ID, kbID, types.AuditActionKnowledgeDeleted,
+				"knowledge", knowledge.ID, types.AuditOutcomeSuccess,
+				map[string]any{"title": knowledge.Title, "type": knowledge.Type})
+			continue
+		}
+		recordKBActivity(ctx, s.audit, tenantInfo.ID, kbID, types.AuditActionKnowledgeBatchDeleted,
+			"knowledge", "", types.AuditOutcomeSuccess, map[string]any{"count": len(ids)})
+	}
+	return resultErr
 }
 
 func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, single bool) error {
@@ -625,6 +730,11 @@ func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, sin
 			logger.Warnf(ctx, "Failed to delete tag relations for knowledge %s: %v", knowledgeID, err)
 		}
 	}
+	if !plan.rowsDeleted {
+		if err := s.repo.MarkKnowledgeDeletePending(ctx, tenantInfo.ID, ids); err != nil {
+			return err
+		}
+	}
 	// Delete the rows before physical copies so cleanup callbacks and other workers
 	// cannot observe a live source while its backing file is being removed.
 	if !plan.rowsDeleted {
@@ -690,8 +800,9 @@ func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, sin
 		deleteExtractedImages(ctx, fSvc, knowledgeResourceOwners(s.resourceCatalog, kbKnowledgeIDs[kbID]...), urls)
 	}
 	// TenantInfo can be shared by concurrent cleanup branches; update only storage accounting in the repository.
-	if err := s.tenantRepo.AdjustStorageUsed(ctx, tenantInfo.ID, storageAdjust); err != nil {
+	if err := s.tenantRepo.FinalizeKnowledgeDelete(ctx, tenantInfo.ID, ids, storageAdjust); err != nil {
 		logger.GetLogger(ctx).WithField("error", err).Errorf("DeleteKnowledge update tenant storage used failed")
+		return errors.Join(cleanupResult, err)
 	}
 	byKB := make(map[string][]*types.Knowledge)
 	for i := range knowledgeList {

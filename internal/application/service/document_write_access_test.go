@@ -45,7 +45,17 @@ func (r documentKBRepo) GetKnowledgeBaseByID(ctx context.Context, id string) (*t
 
 type documentKnowledgeSpy struct {
 	interfaces.KnowledgeRepository
-	writes int
+	writes     int
+	restoreErr error
+}
+
+func (r *documentKnowledgeSpy) RestoreKnowledgeAfterDeleteFailure(
+	ctx context.Context, tenant uint64, ids []string, message string,
+) error {
+	if r.restoreErr != nil {
+		return r.restoreErr
+	}
+	return r.KnowledgeRepository.RestoreKnowledgeAfterDeleteFailure(ctx, tenant, ids, message)
 }
 
 func (r *documentKnowledgeSpy) UpdateKnowledge(ctx context.Context, k *types.Knowledge) error {
@@ -145,7 +155,18 @@ func (r *documentTenantSpy) GetTenantByID(_ context.Context, id uint64) (*types.
 	return &types.Tenant{ID: id}, nil
 }
 
-func (r *documentTenantSpy) AdjustStorageUsed(_ context.Context, _ uint64, delta int64) error {
+func (r *documentTenantSpy) AdjustStorageUsed(ctx context.Context, tenant uint64, delta int64) error {
+	if err := r.TenantRepository.AdjustStorageUsed(ctx, tenant, delta); err != nil {
+		return err
+	}
+	r.adjustments = append(r.adjustments, delta)
+	return nil
+}
+
+func (r *documentTenantSpy) FinalizeKnowledgeDelete(ctx context.Context, tenant uint64, ids []string, delta int64) error {
+	if err := r.TenantRepository.FinalizeKnowledgeDelete(ctx, tenant, ids, delta); err != nil {
+		return err
+	}
 	r.adjustments = append(r.adjustments, delta)
 	return nil
 }
@@ -198,6 +219,7 @@ func newDocumentWriteFixture(t *testing.T) *documentWriteFixture {
 			&types.KnowledgeTag{},
 			&types.KnowledgeTagRelation{},
 			&types.ChunkRevision{},
+			&types.Tenant{},
 		),
 	)
 	repo := &documentKnowledgeSpy{KnowledgeRepository: repository.NewKnowledgeRepository(db)}
@@ -226,6 +248,7 @@ func newDocumentWriteFixture(t *testing.T) *documentWriteFixture {
 	} {
 		require.NoError(t, db.Create(row).Error)
 	}
+	require.NoError(t, db.Create(&types.Tenant{ID: 7, StorageUsed: 100}).Error)
 	for _, row := range []*types.Chunk{
 		{
 			ID:              "chunk",
@@ -248,7 +271,8 @@ func newDocumentWriteFixture(t *testing.T) *documentWriteFixture {
 		require.NoError(t, db.Create(row).Error)
 	}
 	require.NoError(t, db.Create(&types.KnowledgeTag{ID: "tag", TenantID: 7, KnowledgeBaseID: "kb", Name: "tag"}).Error)
-	graph, files, tenants := &documentGraphSpy{}, &documentFileSpy{}, &documentTenantSpy{}
+	graph, files := &documentGraphSpy{}, &documentFileSpy{}
+	tenants := &documentTenantSpy{TenantRepository: repository.NewTenantRepository(db)}
 	chunks := &chunkService{chunkRepository: chunkRepo, knowledgeRepo: repo, kbRepository: documentKBRepo{lookup: kbs}}
 	svc := &knowledgeService{
 		repo:         repo,
@@ -692,6 +716,36 @@ func TestKnowledgeDeleteRestoresOnlyCopiesThatFailedPhysicalCleanup(t *testing.T
 	require.NoError(t, f.svc.DeleteKnowledgeList(f.ctx, []string{"doc-2"}))
 	require.Equal(t, []int64{-5, -7}, f.tenants.adjustments,
 		"retry must finish the failed copy and release its storage exactly once")
+}
+
+func TestKnowledgeDeleteRetryFindsTombstoneWhenFailureRestoreFails(t *testing.T) {
+	f := newDocumentWriteFixture(t)
+	require.NoError(t, f.db.Model(&types.Knowledge{}).Where("id = ?", "doc").Updates(map[string]any{
+		"file_path": "local://7/docs/doc.md",
+	}).Error)
+	f.files.deleteErr = errors.New("temporary storage outage")
+	f.repo.restoreErr = errors.New("database temporarily unavailable")
+	err := f.svc.DeleteKnowledge(f.ctx, "doc")
+	require.ErrorContains(t, err, f.files.deleteErr.Error())
+	require.ErrorContains(t, err, f.repo.restoreErr.Error())
+
+	f.files.deleteErr = nil
+	f.repo.restoreErr = nil
+	require.NoError(t, f.svc.DeleteKnowledgeList(f.ctx, []string{"doc"}))
+	require.Equal(t, []int64{-5}, f.tenants.adjustments,
+		"resuming a tombstone must finish storage accounting exactly once")
+	var deleted types.Knowledge
+	require.NoError(t, f.db.Unscoped().Where("id = ?", "doc").First(&deleted).Error)
+	require.True(t, deleted.DeletedAt.Valid)
+	require.Empty(t, deleted.ErrorMessage, "finalization clears the durable retry marker")
+	var tenant types.Tenant
+	require.NoError(t, f.db.First(&tenant, "id = ?", 7).Error)
+	require.EqualValues(t, 95, tenant.StorageUsed)
+	task := deleteDocumentTask(t, types.KnowledgeListDeletePayload{
+		TenantID: 7, KnowledgeBaseID: "kb", KnowledgeIDs: []string{"doc"},
+	})
+	require.NoError(t, f.svc.ProcessKnowledgeListDelete(f.ctx, task))
+	require.Equal(t, []int64{-5}, f.tenants.adjustments, "a completed task retry must be a no-op")
 }
 
 func TestDocumentWritesRejectMoveInProgress(t *testing.T) {

@@ -33,6 +33,10 @@ func (datasourceReplacementTenant) AdjustStorageUsed(context.Context, uint64, in
 	return nil
 }
 
+func (datasourceReplacementTenant) FinalizeKnowledgeDelete(context.Context, uint64, []string, int64) error {
+	return nil
+}
+
 type datasourceReplacementQueue struct {
 	t      *testing.T
 	repo   interfaces.KnowledgeRepository

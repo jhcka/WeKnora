@@ -43,6 +43,8 @@ const (
 
 // Knowledge parse status constants
 const (
+	// KnowledgeDeleteCleanupPending marks a soft-deleted row with unfinished deletion finalization.
+	KnowledgeDeleteCleanupPending = "__weknora_delete_cleanup_pending__"
 	// ParseStatusPending indicates the knowledge is waiting to be processed
 	ParseStatusPending = "pending"
 	// ParseStatusProcessing indicates the knowledge is being processed

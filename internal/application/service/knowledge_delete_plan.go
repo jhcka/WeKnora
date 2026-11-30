@@ -73,13 +73,14 @@ func deleteReferencedKnowledge(
 
 type knowledgeDeletePlan struct {
 	// A datasource replacement already soft-deleted the old row atomically.
-	rowsDeleted bool
-	ctx         context.Context
-	ids         []string
-	knowledge   []*types.Knowledge
-	kbs         map[string]*types.KnowledgeBase
-	files       map[string]interfaces.FileService
-	imageInfo   []interfaces.ChunkImageInfo
+	rowsDeleted       bool
+	ctx               context.Context
+	ids               []string
+	knowledge         []*types.Knowledge
+	kbs               map[string]*types.KnowledgeBase
+	files             map[string]interfaces.FileService
+	imageInfo         []interfaces.ChunkImageInfo
+	pendingCleanupIDs []string
 }
 
 func (s *knowledgeService) planKnowledgeDelete(ctx context.Context, ids []string) (*knowledgeDeletePlan, error) {
@@ -120,6 +121,21 @@ func (s *knowledgeService) planKnowledgeDelete(ctx context.Context, ids []string
 			byID[row.ID] = row
 		}
 	}
+	pendingRows, err := s.repo.ListKnowledgeDeletePending(ctx, tenant, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range pendingRows {
+		if row != nil && row.TenantID == tenant {
+			byID[row.ID] = row
+		}
+	}
+	pendingIDs := make(map[string]struct{}, len(pendingRows))
+	for _, row := range pendingRows {
+		if row != nil {
+			pendingIDs[row.ID] = struct{}{}
+		}
+	}
 	for _, id := range ids {
 		row := byID[id]
 		if row == nil {
@@ -150,6 +166,9 @@ func (s *knowledgeService) planKnowledgeDelete(ctx context.Context, ids []string
 		copyOfRow := *row
 		plan.knowledge = append(plan.knowledge, &copyOfRow)
 		plan.ids = append(plan.ids, id)
+		if _, pending := pendingIDs[id]; pending {
+			plan.pendingCleanupIDs = append(plan.pendingCleanupIDs, id)
+		}
 	}
 	if len(plan.ids) == 0 {
 		return plan, nil

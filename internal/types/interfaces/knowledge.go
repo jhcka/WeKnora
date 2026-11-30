@@ -275,6 +275,10 @@ type KnowledgeRepository interface {
 	DeleteKnowledgeList(ctx context.Context, tenantID uint64, ids []string) error
 	// RestoreKnowledgeAfterDeleteFailure makes failed physical cleanup visible and retryable.
 	RestoreKnowledgeAfterDeleteFailure(ctx context.Context, tenantID uint64, ids []string, message string) error
+	// ListKnowledgeDeletePending loads exact tombstones whose imported copy cleanup is unfinished.
+	ListKnowledgeDeletePending(ctx context.Context, tenantID uint64, ids []string) ([]*types.Knowledge, error)
+	// MarkKnowledgeDeletePending persists the retry marker before soft deletion.
+	MarkKnowledgeDeletePending(ctx context.Context, tenantID uint64, ids []string) error
 	GetKnowledgeBatch(ctx context.Context, tenantID uint64, ids []string) ([]*types.Knowledge, error)
 	// GetKnowledgeBatchByIDOnly returns knowledge by IDs without tenant filter
 	// (for shared-KB resolution; callers check permissions on every row).
