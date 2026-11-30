@@ -307,6 +307,18 @@ func TestPython312RealFixturesRemapAndAssign(t *testing.T) {
 				assert.Contains(t, allQuotes, "13%")
 				assert.NotContains(t, allQuotes, "resource://")
 				assert.NotContains(t, allQuotes, "images/")
+
+				// Standalone drawing excluded by Python producer must stay unlocated both
+				// before and after image URL rewriting.
+				origImgByte := strings.Index(rec.Content, "images/")
+				require.GreaterOrEqual(t, origImgByte, 0)
+				origImgRune := utf8.RuneCountInString(rec.Content[:origImgByte])
+				assert.Empty(t, directIdx.LocatorsAt(origImgRune), "raw Python blocks must not cover standalone image")
+
+				rewrittenImgByte := strings.Index(final, "resource://")
+				require.GreaterOrEqual(t, rewrittenImgByte, 0)
+				rewrittenImgRune := utf8.RuneCountInString(final[:rewrittenImgByte])
+				assert.Empty(t, remapIdx.LocatorsAt(rewrittenImgRune), "RemapBlocks must not expand preceding table block over standalone image after URL rewrite")
 			}
 
 			// Per-block subrange queries resolve cleanly to the exact single unit/slide.

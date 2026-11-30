@@ -29,9 +29,17 @@ const alignMinRunes = 2
 // match would cascade into a whole section losing its locators. Such a
 // unit is skipped instead and the units after it still align.
 func Align(markdown string, units []Unit) []types.SourceBlock {
+	blocks, _ := alignWithIndices(markdown, units)
+	return blocks
+}
+
+func alignWithIndices(markdown string, units []Unit) ([]types.SourceBlock, []int) {
 	norm := normalizeMarkdown(markdown)
 	runes := []rune(markdown)
-	var blocks []types.SourceBlock
+	var (
+		blocks  []types.SourceBlock
+		indices []int
+	)
 	cursor, floor := 0, 0
 	counts := make(map[string]int)
 	for _, u := range units {
@@ -91,27 +99,77 @@ func Align(markdown string, units []Unit) []types.SourceBlock {
 		}
 		start := lineLeadStart(runes, norm.pos[at], floor)
 		end := norm.end[endByte-1]
-		// Include trailing markup/URLs on the matched line and blank lines,
-		// but stop before the next visible text's line. This also preserves
-		// an image's destination without swallowing another paragraph.
-		if endByte == len(norm.text) {
-			end = len(runes)
-		} else {
+		// Include trailing markup/URLs on the matched line and blank or
+		// non-image decorative lines, stopping before the next visible text's
+		// line or any standalone image line that the unit did not match.
+		limit := len(runes)
+		if endByte < len(norm.text) {
 			next := norm.pos[endByte]
 			lead := next
 			for lead > 0 && runes[lead-1] != '\n' {
 				lead--
 			}
 			if lead >= end {
-				end = lead
+				limit = lead
+			} else {
+				limit = end
 			}
 		}
+		end = trailingUnitEnd(runes, end, limit)
 		loc := u.Locator
 		loc.Mapping = "exact"
 		blocks = append(blocks, types.SourceBlock{Start: start, End: end, Locator: loc})
+		indices = append(indices, i)
 		cursor, floor = endByte, end
 	}
-	return blocks
+	return blocks, indices
+}
+
+// trailingUnitEnd advances from end to the end of its matched line and through
+// subsequent blank or decorative lines up to limit, stopping before any
+// standalone image line so an unaligned drawing/<img> is not swallowed.
+func trailingUnitEnd(runes []rune, end, limit int) int {
+	pos := end
+	for pos < limit && runes[pos] != '\n' {
+		pos++
+	}
+	if pos < limit && runes[pos] == '\n' {
+		pos++
+	}
+	for pos < limit {
+		lineEnd := pos
+		for lineEnd < limit && runes[lineEnd] != '\n' {
+			lineEnd++
+		}
+		if hasImageSyntax(string(runes[pos:lineEnd])) {
+			return pos
+		}
+		pos = lineEnd
+		if pos < limit && runes[pos] == '\n' {
+			pos++
+		}
+	}
+	return pos
+}
+
+func hasImageSyntax(s string) bool {
+	if idx := strings.Index(s, "!["); idx >= 0 && strings.IndexByte(s[idx+2:], ']') >= 0 {
+		return true
+	}
+	lower := strings.ToLower(s)
+	for i := 0; i < len(lower); {
+		rel := strings.Index(lower[i:], "<img")
+		if rel < 0 {
+			return false
+		}
+		after := i + rel + len("<img")
+		if after == len(lower) || lower[after] == '>' || lower[after] == '/' ||
+			lower[after] == ' ' || lower[after] == '\t' || lower[after] == '\r' || lower[after] == '\n' {
+			return true
+		}
+		i = after
+	}
+	return false
 }
 
 // alignIndexPrefixBytes bounds the prefix used to bucket patterns. Long unit

@@ -116,7 +116,10 @@ func (r *Remapper) lineLen(starts []int, total, j int) int {
 }
 
 // RemapBlocks re-aims blocks recorded against oldText at newText. Blocks
-// that collapse to nothing are dropped.
+// that collapse to nothing are dropped. When a source block genuinely
+// enclosed an image line outside its aligned text line (before or after),
+// the remapped range preserves that image ownership without expanding onto
+// unowned standalone images.
 func RemapBlocks(blocks []types.SourceBlock, oldText, newText string) []types.SourceBlock {
 	if len(blocks) == 0 || oldText == newText {
 		return blocks
@@ -124,15 +127,51 @@ func RemapBlocks(blocks []types.SourceBlock, oldText, newText string) []types.So
 	// Re-align full block text after markup/URL rewrites. Proportional
 	// interpolation can manufacture a location for deleted or changed content.
 	oldRunes := []rune(oldText)
+	validBlocks := make([]types.SourceBlock, 0, len(blocks))
 	units := make([]Unit, 0, len(blocks))
 	for _, b := range blocks {
 		if b.Start < 0 || b.End > len(oldRunes) || b.End <= b.Start {
 			continue
 		}
 		text := normalizeMarkdown(string(oldRunes[b.Start:b.End])).text
+		validBlocks = append(validBlocks, b)
 		units = append(units, Unit{Text: text, Locator: b.Locator})
 	}
-	return Align(newText, units)
+	aligned, unitIdx := alignWithIndices(newText, units)
+	if len(aligned) == 0 {
+		return aligned
+	}
+	var (
+		remapper *Remapper
+		newRunes []rune
+	)
+	for m := range aligned {
+		orig := validBlocks[unitIdx[m]]
+		if !hasImageSyntax(string(oldRunes[orig.Start:orig.End])) {
+			continue
+		}
+		if remapper == nil {
+			remapper = NewRemapper(oldText, newText)
+			newRunes = []rune(newText)
+		}
+		minStart := 0
+		if m > 0 {
+			minStart = aligned[m-1].End
+		}
+		maxEnd := len(newRunes)
+		if m+1 < len(aligned) {
+			maxEnd = aligned[m+1].Start
+		}
+		if mappedStart := max(minStart, remapper.Map(orig.Start)); mappedStart < aligned[m].Start &&
+			hasImageSyntax(string(newRunes[mappedStart:aligned[m].Start])) {
+			aligned[m].Start = mappedStart
+		}
+		if mappedEnd := min(maxEnd, remapper.Map(orig.End)); mappedEnd > aligned[m].End &&
+			hasImageSyntax(string(newRunes[aligned[m].End:mappedEnd])) {
+			aligned[m].End = mappedEnd
+		}
+	}
+	return aligned
 }
 
 // splitLines returns each line's comparison key (without its line break or a

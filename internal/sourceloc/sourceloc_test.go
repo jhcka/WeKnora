@@ -76,6 +76,112 @@ func TestRemapBlocksKeepsRewrittenLinesOnTheirPages(t *testing.T) {
 	}
 }
 
+// Synthetic generic remapper unit tests (not producer projections):
+// verify that URL rewriting keeps images genuinely owned inside a verified
+// source span while never expanding an exact block over unowned standalone
+// images (at EOF, between blocks, or as HTML <img>).
+func TestRemapBlocksPreservesOwnedImagesAndExcludesUnownedImages(t *testing.T) {
+	t.Run("synthetic_owned_images_preserved_across_url_rewrite", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			oldText string
+			newText string
+			blocks  []types.SourceBlock
+			want    int
+		}{
+			{
+				name:    "inline_same_line",
+				oldText: "见图 ![](images/a.png) 说明",
+				newText: "见图 ![](resource://1/a.png) 说明",
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("见图 ![](images/a.png) 说明")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2}},
+				},
+				want: 2,
+			},
+			{
+				name:    "trailing_line_inside_block",
+				oldText: "第一页正文\n\n![](images/a.png)\n\n第二页正文",
+				newText: "第一页正文\n\n![](resource://1/a.png)\n\n第二页正文",
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("第一页正文\n\n![](images/a.png)")), Locator: types.SourceLocator{Type: types.SourceLocatorPDF, Page: 1}},
+					{Start: len([]rune("第一页正文\n\n![](images/a.png)\n\n")), End: len([]rune("第一页正文\n\n![](images/a.png)\n\n第二页正文")), Locator: types.SourceLocator{Type: types.SourceLocatorPDF, Page: 2}},
+				},
+				want: 1,
+			},
+			{
+				name:    "leading_line_inside_block",
+				oldText: "![](images/a.png)\n\n第一页正文",
+				newText: "![](resource://1/a.png)\n\n第一页正文",
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("![](images/a.png)\n\n第一页正文")), Locator: types.SourceLocator{Type: types.SourceLocatorPDF, Page: 1}},
+				},
+				want: 1,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				remapped := RemapBlocks(tc.blocks, tc.oldText, tc.newText)
+				idx := NewIndex(tc.newText, remapped)
+				require.NotNil(t, idx)
+				at := strings.Index(tc.newText, "resource://")
+				require.GreaterOrEqual(t, at, 0)
+				locs := idx.LocatorsAt(utf8.RuneCountInString(tc.newText[:at]))
+				require.Len(t, locs, 1)
+				if locs[0].Type == types.SourceLocatorDocx {
+					assert.Equal(t, tc.want, locs[0].Block)
+				} else {
+					assert.Equal(t, tc.want, locs[0].Page)
+				}
+			})
+		}
+	})
+
+	t.Run("synthetic_unowned_standalone_images_remain_unlocated", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			oldText string
+			newText string
+			blocks  []types.SourceBlock
+		}{
+			{
+				name:    "trailing_unowned_eof",
+				oldText: "第一段正文\n\n![](images/unowned.png)",
+				newText: "第一段正文\n\n![](resource://1/unowned.png)",
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("第一段正文")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 1}},
+				},
+			},
+			{
+				name:    "middle_unowned_between_blocks",
+				oldText: "第一段正文\n\n![](images/unowned.png)\n\n第二段正文",
+				newText: "第一段正文\n\n![](resource://1/unowned.png)\n\n第二段正文",
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("第一段正文")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 1}},
+					{Start: len([]rune("第一段正文\n\n![](images/unowned.png)\n\n")), End: len([]rune("第一段正文\n\n![](images/unowned.png)\n\n第二段正文")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 3}},
+				},
+			},
+			{
+				name:    "html_img_trailing_unowned",
+				oldText: "第一段正文\n\n<img src=\"images/unowned.png\">",
+				newText: "第一段正文\n\n![](resource://1/unowned.png)",
+				blocks: []types.SourceBlock{
+					{Start: 0, End: len([]rune("第一段正文")), Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 1}},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				remapped := RemapBlocks(tc.blocks, tc.oldText, tc.newText)
+				idx := NewIndex(tc.newText, remapped)
+				require.NotNil(t, idx)
+				at := strings.Index(tc.newText, "resource://")
+				require.GreaterOrEqual(t, at, 0)
+				assert.Empty(t, idx.LocatorsAt(utf8.RuneCountInString(tc.newText[:at])))
+			})
+		}
+	})
+}
+
 func TestAlignPlacesUnitsInOrder(t *testing.T) {
 	md := "# 公路工程\n\n8.14.11 索夹与吊索施工应符合下列规定：\n\n1. 在满足施工需要的前提下，应减小猫道面层开孔面积。\n\n" +
 		"![图](data:image/png;base64,QUJDREVGR0g=)\n\n| 列 | 值 |\n| --- | --- |\n| 高度 | 12m |\n"

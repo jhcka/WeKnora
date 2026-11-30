@@ -110,11 +110,19 @@ func (q *officeQueueCapture) Enqueue(task *asynq.Task, _ ...asynq.Option) (*asyn
 }
 
 func (q *officeQueueCapture) takeDocumentProcessTasks() []*asynq.Task {
+	return q.takeTasksByType(types.TypeDocumentProcess)
+}
+
+func (q *officeQueueCapture) takeImageMultimodalTasks() []*asynq.Task {
+	return q.takeTasksByType(types.TypeImageMultimodal)
+}
+
+func (q *officeQueueCapture) takeTasksByType(taskType string) []*asynq.Task {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	var matched, rest []*asynq.Task
 	for _, t := range q.tasks {
-		if t.Type() == types.TypeDocumentProcess {
+		if t.Type() == taskType {
 			matched = append(matched, t)
 		} else {
 			rest = append(rest, t)
@@ -374,6 +382,11 @@ func TestOfficePython312FixturesProcessAndPersistLocators(t *testing.T) {
 					Engine:    rec.ParserEngine,
 				}},
 			}
+			if rec.OriginalFile == "complex-image64.docx" {
+				enableMM := true
+				overrides.EnableMultimodel = &enableMM
+				overrides.VLMConfig = &types.VLMConfig{Enabled: true, ModelID: "vlm-unit2"}
+			}
 
 			knowledge, err := h.svc.CreateKnowledgeFromFile(
 				ctx, h.kb.ID, fh, nil, nil, "", nil, "", overrides,
@@ -381,6 +394,9 @@ func TestOfficePython312FixturesProcessAndPersistLocators(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, orig.MD5, knowledge.FileHash, "Knowledge.FileHash must remain original MD5")
 			require.NotEqual(t, orig.SHA256, knowledge.FileHash)
+			if rec.OriginalFile == "complex-image64.docx" {
+				useLiteCounter(t, knowledge.ID)
+			}
 
 			tasks := h.queue.takeDocumentProcessTasks()
 			require.Len(t, tasks, 1)
@@ -465,6 +481,13 @@ func TestOfficePython312FixturesProcessAndPersistLocators(t *testing.T) {
 				}, []types.SourceLocator(combinedLocs))
 				assert.NotContains(t, quotes, "resource://")
 				assert.NotContains(t, quotes, "images/")
+
+				mmTasks := h.queue.takeImageMultimodalTasks()
+				require.Len(t, mmTasks, 1, "expected multimodal image task for real 64x64 image")
+				var mmPayload types.ImageMultimodalPayload
+				require.NoError(t, json.Unmarshal(mmTasks[0].Payload(), &mmPayload))
+				assert.Contains(t, mmPayload.ImageURL, "resource://")
+				assert.Empty(t, mmPayload.SourceLocators, "standalone image excluded by real Python producer must not inherit preceding table block after URL rewrite")
 			}
 
 			// Verify original /download path returns exact original bytes (SHA256 unchanged).
@@ -479,6 +502,32 @@ func TestOfficePython312FixturesProcessAndPersistLocators(t *testing.T) {
 			assert.Equal(t, orig.SHA256, hex.EncodeToString(dl256[:]))
 		})
 	}
+}
+
+// TestOfficeBuildSourceIndexDoesNotInventIndependentImageBlock reproduces
+// F1 directly at buildSourceIndex using the authoritative complex-image64.docx
+// default Python fixture: URL rewriting must not assign block 3 to the
+// standalone drawing that Python excluded from source_blocks.
+func TestOfficeBuildSourceIndexDoesNotInventIndependentImageBlock(t *testing.T) {
+	bundle := loadOfficePython312Bundle(t)
+	for _, rec := range bundle.Records {
+		if rec.OriginalFile != "complex-image64.docx" || rec.ParserEngine != "" {
+			continue
+		}
+		require.Len(t, rec.ImageRefs, 1)
+		blocks := dtoToSourceBlocks(rec.SourceBlocks)
+		for i := range blocks {
+			blocks[i].Locator.SourceHash = rec.InputMD5
+		}
+		const url = "resource://tenant-1/rewritten-image.png"
+		final := strings.ReplaceAll(rec.Content, rec.ImageRefs[0].OriginalRef, url)
+		images := []docparser.StoredImage{{ServingURL: url}}
+		idx := buildSourceIndex(rec.Content, blocks, final, images)
+		require.NotNil(t, idx)
+		assert.Empty(t, images[0].SourceLocators, "standalone image excluded by real Python producer must not inherit preceding table block after URL rewrite")
+		return
+	}
+	t.Fatal("missing authoritative complex-image64 fixture")
 }
 
 // TestOffice2x2EmbeddedImageIconSkippedWithDefaultIsOriginal verifies that
