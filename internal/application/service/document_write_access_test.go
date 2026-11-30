@@ -674,7 +674,7 @@ func TestKnowledgeDeleteRestoresOnlyCopiesThatFailedPhysicalCleanup(t *testing.T
 	require.NoError(t, f.db.Create(&types.Knowledge{
 		ID: "doc-2", TenantID: 7, KnowledgeBaseID: "kb", Title: "second",
 		Type: types.KnowledgeTypeManual, ParseStatus: types.ManualKnowledgeStatusDraft,
-		FilePath: "local://7/docs/doc-2.md",
+		FilePath: "local://7/docs/doc-2.md", StorageSize: 7,
 	}).Error)
 	f.files.deleteErrs = map[string]error{"local://7/docs/doc-2.md": failedErr}
 
@@ -686,6 +686,12 @@ func TestKnowledgeDeleteRestoresOnlyCopiesThatFailedPhysicalCleanup(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, types.ParseStatusFailed, failedRow.ParseStatus)
 	require.Contains(t, failedRow.ErrorMessage, failedErr.Error())
+	require.Equal(t, []int64{-5}, f.tenants.adjustments,
+		"the successfully removed copy must release storage before the batch returns its error")
+	f.files.deleteErrs = nil
+	require.NoError(t, f.svc.DeleteKnowledgeList(f.ctx, []string{"doc-2"}))
+	require.Equal(t, []int64{-5, -7}, f.tenants.adjustments,
+		"retry must finish the failed copy and release its storage exactly once")
 }
 
 func TestDocumentWritesRejectMoveInProgress(t *testing.T) {

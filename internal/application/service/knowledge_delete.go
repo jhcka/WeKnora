@@ -650,8 +650,30 @@ func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, sin
 			fileCleanupIDs = append(fileCleanupIDs, knowledge.ID)
 		}
 	}
+	var cleanupResult error
 	if fileCleanupErr != nil {
-		return s.surfaceKnowledgeDeleteFailure(plan, fileCleanupErr, fileCleanupIDs)
+		cleanupResult = s.surfaceKnowledgeDeleteFailure(plan, fileCleanupErr, fileCleanupIDs)
+		failed := make(map[string]struct{}, len(fileCleanupIDs))
+		for _, id := range fileCleanupIDs {
+			failed[id] = struct{}{}
+		}
+		var completed []*types.Knowledge
+		var completedIDs []string
+		completedByKB := make(map[string][]string)
+		for _, knowledge := range knowledgeList {
+			if _, failedCopy := failed[knowledge.ID]; failedCopy {
+				continue
+			}
+			completed = append(completed, knowledge)
+			completedIDs = append(completedIDs, knowledge.ID)
+			completedByKB[knowledge.KnowledgeBaseID] = append(
+				completedByKB[knowledge.KnowledgeBaseID], knowledge.ID,
+			)
+		}
+		if len(completed) == 0 {
+			return cleanupResult
+		}
+		knowledgeList, ids, kbKnowledgeIDs = completed, completedIDs, completedByKB
 	}
 
 	storageAdjust := int64(0)
@@ -701,7 +723,7 @@ func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, sin
 		recordKBActivity(ctx, s.audit, tenantInfo.ID, kbID, types.AuditActionKnowledgeBatchDeleted,
 			"knowledge", "", types.AuditOutcomeSuccess, details)
 	}
-	return nil
+	return cleanupResult
 }
 
 func (s *knowledgeService) surfaceKnowledgeDeleteFailure(
