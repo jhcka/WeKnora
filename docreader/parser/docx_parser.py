@@ -59,9 +59,20 @@ from PIL import Image
 from docreader.config import CONFIG
 from docreader.models.document import Document as DocumentModel
 from docreader.parser.base_parser import BaseParser
+from docreader.parser.office_locator import office_source_blocks
 from docreader.utils import endecode
 
 logger = logging.getLogger(__name__)
+
+
+def _attach_docx_source_blocks(
+    content: bytes, document: DocumentModel
+) -> DocumentModel:
+    if not document.source_blocks:
+        document.source_blocks = office_source_blocks(
+            content, "docx", document.content
+        )
+    return document
 
 _W_P = qn("w:p")
 _W_TBL = qn("w:tbl")
@@ -352,7 +363,9 @@ class DocxParser(BaseParser):
             )
 
             image_parts.update(inline_images)
-            return DocumentModel(content=text, images=image_parts)
+            return _attach_docx_source_blocks(
+                content, DocumentModel(content=text, images=image_parts)
+            )
         except Exception as e:
             logger.error(f"Error parsing DOCX document: {str(e)}")
             logger.error(f"Detailed stack trace: {traceback.format_exc()}")
@@ -407,7 +420,9 @@ class DocxParser(BaseParser):
                 logger.warning("No text extracted using simplified method")
                 return DocumentModel()
 
-            return DocumentModel(content=result_text)
+            return _attach_docx_source_blocks(
+                content, DocumentModel(content=result_text)
+            )
         except Exception as backup_error:
             processing_time = time.time() - start_time
             logger.error(

@@ -17,6 +17,23 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 
+def _source_blocks_fit_content(source_blocks, content: str) -> bool:
+    if not source_blocks:
+        return False
+    for block in source_blocks:
+        try:
+            start, end = block["start"], block["end"]
+        except (KeyError, TypeError):
+            return False
+        if (
+            not isinstance(start, int)
+            or not isinstance(end, int)
+            or not 0 <= start < end <= len(content)
+        ):
+            return False
+    return True
+
+
 class FirstParser(BaseParser):
     """
     First-success parser that tries multiple parsers in sequence.
@@ -136,15 +153,30 @@ class PipelineParser(BaseParser):
         images: Dict[str, str] = {}
         metadata: Dict = {}
         document = Document()
+        previous_document = None
         for p in self._parsers:
             logger.info(f"PipelineParser: using parser {p.__class__.__name__}")
             # Parse content with current parser
-            document = p.parse_into_text(content)
+            next_document = p.parse_into_text(content)
+            if (
+                previous_document is not None
+                and previous_document.source_blocks
+                and not next_document.source_blocks
+            ):
+                if (
+                    next_document.content == previous_document.content
+                    and _source_blocks_fit_content(
+                        previous_document.source_blocks, next_document.content
+                    )
+                ):
+                    next_document.source_blocks = list(previous_document.source_blocks)
+            document = next_document
             # Convert document content back to bytes for next parser
             content = endecode.encode_bytes(document.content)
             # Accumulate images and metadata from this parser
             images.update(document.images)
             metadata.update(document.metadata)
+            previous_document = document
         # Merge all accumulated images and metadata into final document
         document.images.update(images)
         document.metadata.update(metadata)

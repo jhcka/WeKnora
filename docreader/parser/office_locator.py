@@ -150,22 +150,23 @@ def docx_units(data: bytes) -> List[Dict[str, Any]]:
     units: List[Dict[str, Any]] = []
     block_counter = 0
 
-    def walk_body(container: ET.Element) -> None:
+    def walk_body(container: ET.Element, include_units: bool = True) -> None:
         nonlocal block_counter
         for child in container:
             if len(units) >= _MAX_UNITS:
                 return
             name = _local(child.tag)
             if name == "sdt":
-                if _is_toc_or_placeholder_sdt(child):
-                    continue
+                include_sdt_units = (
+                    include_units and not _is_toc_or_placeholder_sdt(child)
+                )
                 for sub in child:
                     if _local(sub.tag) == "sdtContent":
-                        walk_body(sub)
+                        walk_body(sub, include_sdt_units)
             elif name == "p":
                 block_counter += 1
                 text = _docx_paragraph_text(child)
-                if text:
+                if text and include_units:
                     units.append({
                         "text": text,
                         "locator": {"type": "docx", "block": block_counter},
@@ -175,7 +176,7 @@ def docx_units(data: bytes) -> List[Dict[str, Any]]:
                 for row in child:
                     if _local(row.tag) == "tr":
                         row_text = _docx_row_text(row)
-                        if row_text and len(units) < _MAX_UNITS:
+                        if include_units and row_text and len(units) < _MAX_UNITS:
                             units.append({
                                 "text": row_text,
                                 "locator": {"type": "docx", "block": block_counter},
@@ -277,7 +278,7 @@ def pptx_units(data: bytes) -> List[Dict[str, Any]]:
             pres = ET.fromstring(raw_pres)
             rels = _read_rels(zf, "ppt/_rels/presentation.xml.rels")
 
-            slide_rids: List[str] = []
+            slide_rids: List[Optional[str]] = []
             for sld in pres.iter():
                 if _local(sld.tag) == "sldId":
                     rid = next(
@@ -288,14 +289,13 @@ def pptx_units(data: bytes) -> List[Dict[str, Any]]:
                         ),
                         "",
                     )
-                    if rid:
-                        slide_rids.append(rid)
+                    slide_rids.append(rid or None)
 
             units: List[Dict[str, Any]] = []
             for idx, rid in enumerate(slide_rids, start=1):
                 if len(units) >= _MAX_UNITS:
                     break
-                if rid not in rels:
+                if not rid or rid not in rels:
                     continue
                 slide_path = _resolve_part("ppt", rels[rid][1])
                 raw_slide = _read_zip_member(zf, slide_path)
