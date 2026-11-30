@@ -374,12 +374,7 @@ export function resolveReferenceSource(
   const list = Array.isArray(refs) ? refs.filter(Boolean) : []
   const exact = list.find((r) => r.id === chunkId)
   const grouped = exact || list.find((r) => r.chunk_ids?.includes(chunkId))
-  let ref = grouped
-  if (!ref && target?.documentTitle) {
-    const key = resolveReferenceHighlightKey(list, target)
-    const item = key ? buildReferenceList(list).find((i) => i.key === key && i.kind === 'document') : undefined
-    if (item?.knowledgeId) ref = list.find((r) => r.knowledge_id === item.knowledgeId)
-  }
+  const ref = grouped
   if (!ref?.knowledge_id || isWebReference(ref) || isToolReference(ref) || ref.chunk_type === 'faq') return null
   return {
     chunkId,
@@ -424,23 +419,6 @@ export function resolveReferenceHighlightKey(
         (item.kind === 'web' && (item.chunkId === raw || item.url === raw)),
     )
     if (hit) return hit.key
-  }
-
-  // Defensive fallback for historical/partially streamed Agent messages whose
-  // tool replay payload no longer contains the exact cited chunk. The public
-  // citation still carries the full document title and KB id, which identify
-  // the same document-level drawer card.
-  if (target.documentTitle) {
-    const title = target.documentTitle.trim().toLowerCase()
-    const candidates = items.filter(
-      (item) => item.kind === 'document' && item.title.trim().toLowerCase() === title,
-    )
-    const scoped = target.knowledgeBaseId
-      // Legacy read_document results omitted the KB id. Accept only one
-      // candidate; loadChunk still verifies its knowledge_id before locating.
-      ? candidates.filter((item) => !item.knowledgeBaseId || item.knowledgeBaseId === target.knowledgeBaseId)
-      : candidates
-    if (scoped.length === 1) return scoped[0]!.key
   }
 
   return null

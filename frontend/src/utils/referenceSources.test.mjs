@@ -5,6 +5,7 @@ import {
   buildReferenceList,
   getDomainFromUrl,
   normalizeReferenceUrl,
+  resolveReferenceSource,
   resolveReferenceHighlightKey,
 } from './referenceSources.ts'
 
@@ -110,7 +111,7 @@ test('resolveReferenceHighlightKey matches any chunk merged into a document item
   )
 })
 
-test('resolveReferenceHighlightKey falls back to document title and knowledge base', () => {
+test('resolveReferenceHighlightKey does not replace a missing chunk with a same-titled document', () => {
   const refs = [
     {
       id: 'available-chunk',
@@ -120,14 +121,31 @@ test('resolveReferenceHighlightKey falls back to document title and knowledge ba
     },
   ]
 
-  assert.equal(
-    resolveReferenceHighlightKey(refs, {
-      chunkId: 'cited-chunk-missing-from-legacy-replay',
-      documentTitle: 'Claude Sonnet 5.md',
-      knowledgeBaseId: 'kb-1',
-    }),
-    'doc:doc-1',
-  )
+  assert.equal(resolveReferenceHighlightKey(refs, {
+    chunkId: 'cited-chunk-missing-from-legacy-replay',
+    documentTitle: 'Claude Sonnet 5.md',
+    knowledgeBaseId: 'kb-1',
+  }), null)
+})
+
+test('a stale citation never resolves to a different same-named document', () => {
+  const refs = [{
+    id: 'chunk-from-version-b',
+    knowledge_id: 'document-b',
+    knowledge_title: 'Policy.docx',
+    knowledge_base_id: 'kb-1',
+  }]
+
+  assert.equal(resolveReferenceSource(refs, {
+    chunkId: 'deleted-version-a-chunk',
+    documentTitle: 'Policy.docx',
+    knowledgeBaseId: 'kb-1',
+  }), null)
+  assert.equal(resolveReferenceHighlightKey(refs, {
+    chunkId: 'deleted-version-a-chunk',
+    documentTitle: 'Policy.docx',
+    knowledgeBaseId: 'kb-1',
+  }), null)
 })
 
 test('normalizeReferenceUrl trims trailing slash', () => {

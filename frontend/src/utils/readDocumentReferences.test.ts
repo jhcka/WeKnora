@@ -15,15 +15,9 @@ const legacy: KnowledgeChunksListData = {
 const summary = 'Listed 14/14 chunks from Proposal.pptx (content omitted from history)'
 const citation = { chunkId: 'cited-chunk', documentTitle: 'Proposal.pptx', knowledgeBaseId: 'kb-1', anchorText: '一期功能' }
 
-test('legacy compacted read_document resolves the actual citation without a saved KB id', () => {
+test('legacy compacted read_document without the cited chunk stays unavailable', () => {
   const refs = readDocumentReferences(legacy, summary, 'Read document')
-  const source = resolveReferenceSource(refs, citation)!
-  assert.equal(source.chunkId, 'cited-chunk')
-  assert.equal(source.knowledgeId, 'doc-1')
-  assert.equal(source.knowledgeBaseId, 'kb-1')
-  assert.equal(source.fileName, 'Proposal.pptx')
-  assert.equal(source.anchorText, '一期功能')
-  assert.equal(source.content, undefined)
+  assert.equal(resolveReferenceSource(refs, citation), null)
 })
 
 test('a legacy document card never turns a document ID or summary into a passage', () => {
