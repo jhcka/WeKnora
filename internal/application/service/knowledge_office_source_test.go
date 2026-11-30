@@ -1,0 +1,810 @@
+package service
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/hibiken/asynq"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+
+	"github.com/Tencent/WeKnora/internal/application/access"
+	"github.com/Tencent/WeKnora/internal/application/repository"
+	filesvc "github.com/Tencent/WeKnora/internal/application/service/file"
+	"github.com/Tencent/WeKnora/internal/infrastructure/docparser"
+	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
+)
+
+type officePython312Bundle struct {
+	Originals map[string]officePython312Original `json:"originals"`
+	Records   []officePython312Record            `json:"records"`
+}
+
+type officePython312Original struct {
+	InputBase64 string `json:"input_base64"`
+	SHA256      string `json:"sha256"`
+	MD5         string `json:"md5"`
+	Bytes       int    `json:"bytes"`
+}
+
+type officePython312Record struct {
+	OriginalFile   string                    `json:"original_file"`
+	UploadType     string                    `json:"upload_type"`
+	ParserEngine   string                    `json:"parser_engine"`
+	InputSHA256    string                    `json:"input_sha256"`
+	InputMD5       string                    `json:"input_md5"`
+	InputBytes     int                       `json:"input_bytes"`
+	Content        string                    `json:"content"`
+	SourceBlocks   []officePython312BlockDTO `json:"source_blocks"`
+	WireBlockCount int                       `json:"wire_block_count"`
+}
+
+type officePython312BlockDTO struct {
+	Start   int                 `json:"start"`
+	End     int                 `json:"end"`
+	Locator types.SourceLocator `json:"locator"`
+}
+
+type officeFixtureDocReader struct {
+	interfaces.DocumentReader
+	mu       sync.Mutex
+	handler  func(req *types.ReadRequest) (*types.ReadResult, error)
+	requests []*types.ReadRequest
+}
+
+func (r *officeFixtureDocReader) IsConnected() bool { return true }
+func (r *officeFixtureDocReader) Kind() string      { return "remote" }
+
+func (r *officeFixtureDocReader) Read(_ context.Context, req *types.ReadRequest) (*types.ReadResult, error) {
+	r.mu.Lock()
+	copied := *req
+	copied.FileContent = append([]byte(nil), req.FileContent...)
+	r.requests = append(r.requests, &copied)
+	fn := r.handler
+	r.mu.Unlock()
+	if fn == nil {
+		return nil, fmt.Errorf("unexpected Read call without handler")
+	}
+	return fn(&copied)
+}
+
+type officeQueueCapture struct {
+	mu    sync.Mutex
+	tasks []*asynq.Task
+}
+
+func (q *officeQueueCapture) Enqueue(task *asynq.Task, _ ...asynq.Option) (*asynq.TaskInfo, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.tasks = append(q.tasks, task)
+	return &asynq.TaskInfo{ID: fmt.Sprintf("task-%d", len(q.tasks)), Queue: types.QueueDefault}, nil
+}
+
+func (q *officeQueueCapture) takeDocumentProcessTasks() []*asynq.Task {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var matched, rest []*asynq.Task
+	for _, t := range q.tasks {
+		if t.Type() == types.TypeDocumentProcess {
+			matched = append(matched, t)
+		} else {
+			rest = append(rest, t)
+		}
+	}
+	q.tasks = rest
+	return matched
+}
+
+type officeKBService struct {
+	interfaces.KnowledgeBaseService
+	db *gorm.DB
+}
+
+func (s *officeKBService) GetKnowledgeBaseByID(ctx context.Context, id string) (*types.KnowledgeBase, error) {
+	var kb types.KnowledgeBase
+	if err := s.db.WithContext(ctx).Where("id = ?", id).First(&kb).Error; err != nil {
+		return nil, err
+	}
+	return &kb, nil
+}
+
+type officeGraphRepo struct {
+	interfaces.RetrieveGraphRepository
+}
+
+func (officeGraphRepo) DelGraph(context.Context, []types.NameSpace) error { return nil }
+
+type officeHarness struct {
+	t         *testing.T
+	db        *gorm.DB
+	tenant    *types.Tenant
+	kb        *types.KnowledgeBase
+	svc       *knowledgeService
+	chunkRepo interfaces.ChunkRepository
+	queue     *officeQueueCapture
+	docReader *officeFixtureDocReader
+}
+
+func newOfficeServiceHarness(t *testing.T) *officeHarness {
+	t.Helper()
+	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared",
+		strings.NewReplacer("/", "_", " ", "_").Replace(t.Name()))
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	require.NoError(t, db.AutoMigrate(
+		&types.Tenant{},
+		&types.KnowledgeBase{},
+		&types.Knowledge{},
+		&types.KnowledgeTag{},
+		&types.KnowledgeTagRelation{},
+		&types.Chunk{},
+		&types.ChunkRevision{},
+		&types.StoredResource{},
+		&types.ResourceBinding{},
+		&types.ResourceAccessGrant{},
+	))
+	require.NoError(t, db.Exec(spanTrackerTestDDL).Error)
+
+	tenant := &types.Tenant{ID: 11, Name: "office-unit2"}
+	require.NoError(t, db.Create(tenant).Error)
+
+	kb := &types.KnowledgeBase{
+		ID:               "kb-office-unit2",
+		TenantID:         tenant.ID,
+		Name:             "Office Unit2 KB",
+		Type:             types.KnowledgeBaseTypeDocument,
+		IndexingStrategy: types.IndexingStrategy{VectorEnabled: false},
+		ChunkingConfig:   types.ChunkingConfig{ChunkSize: 512, ChunkOverlap: 0},
+	}
+	require.NoError(t, db.Create(kb).Error)
+
+	knowledgeRepo := repository.NewKnowledgeRepository(db)
+	chunkRepo := repository.NewChunkRepository(db)
+	tenantRepo := repository.NewTenantRepository(db)
+	catalog := NewResourceCatalog(repository.NewResourceRepository(db))
+	fileSvc := filesvc.NewResourceCatalogFileService(filesvc.NewLocalFileService(t.TempDir(), ""), catalog)
+	queue := &officeQueueCapture{}
+	docReader := &officeFixtureDocReader{}
+	tracker := NewSpanTracker(repository.NewKnowledgeSpanRepository(db), db)
+
+	svc := &knowledgeService{
+		repo:            knowledgeRepo,
+		kbService:       &officeKBService{db: db},
+		chunkRepo:       chunkRepo,
+		chunkService:    &chunkService{chunkRepository: chunkRepo},
+		tenantRepo:      tenantRepo,
+		tenantService:   &inlineImageTenantService{},
+		graphEngine:     officeGraphRepo{},
+		fileSvc:         fileSvc,
+		imageResolver:   docparser.NewImageResolver(),
+		resourceCatalog: catalog,
+		documentReader:  docReader,
+		task:            queue,
+		spanTracker:     tracker,
+	}
+
+	return &officeHarness{
+		t:         t,
+		db:        db,
+		tenant:    tenant,
+		kb:        kb,
+		svc:       svc,
+		chunkRepo: chunkRepo,
+		queue:     queue,
+		docReader: docReader,
+	}
+}
+
+func (h *officeHarness) writeCtx() context.Context {
+	var freshTenant types.Tenant
+	require.NoError(h.t, h.db.Where("id = ?", h.tenant.ID).First(&freshTenant).Error)
+	var freshKB types.KnowledgeBase
+	require.NoError(h.t, h.db.Where("id = ?", h.kb.ID).First(&freshKB).Error)
+
+	ctx := types.WithExecutionTenant(context.Background(), freshTenant.ID)
+	ctx = context.WithValue(ctx, types.TenantIDContextKey, freshTenant.ID)
+	ctx = context.WithValue(ctx, types.TenantInfoContextKey, &freshTenant)
+	ctx, err := access.WithKBTaskWrite(ctx, &freshKB, freshTenant.ID)
+	require.NoError(h.t, err)
+	return ctx
+}
+
+func loadOfficePython312Bundle(t *testing.T) officePython312Bundle {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "sourceloc", "testdata", "office_python312.json"))
+	require.NoError(t, err)
+	var bundle officePython312Bundle
+	require.NoError(t, json.Unmarshal(raw, &bundle))
+	require.Len(t, bundle.Originals, 5)
+	require.Len(t, bundle.Records, 16)
+	return bundle
+}
+
+func decodeOfficeOriginal(t *testing.T, orig officePython312Original) []byte {
+	t.Helper()
+	raw, err := base64.StdEncoding.DecodeString(orig.InputBase64)
+	require.NoError(t, err)
+	require.Len(t, raw, orig.Bytes)
+	sum256 := sha256.Sum256(raw)
+	require.Equal(t, orig.SHA256, hex.EncodeToString(sum256[:]))
+	sumMD5 := md5.Sum(raw)
+	require.Equal(t, orig.MD5, hex.EncodeToString(sumMD5[:]))
+	return raw
+}
+
+func newOfficeMultipartHeader(t *testing.T, fileName string, raw []byte) *multipart.FileHeader {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, err := mw.CreateFormFile("file", fileName)
+	require.NoError(t, err)
+	_, err = part.Write(raw)
+	require.NoError(t, err)
+	require.NoError(t, mw.Close())
+
+	req := httptest.NewRequest(http.MethodPost, "/upload", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	_, fh, err := req.FormFile("file")
+	require.NoError(t, err)
+	return fh
+}
+
+func extractZipMember(t *testing.T, archive []byte, member string) []byte {
+	t.Helper()
+	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	require.NoError(t, err)
+	for _, f := range zr.File {
+		if f.Name == member {
+			rc, err := f.Open()
+			require.NoError(t, err)
+			defer rc.Close()
+			data, err := io.ReadAll(rc)
+			require.NoError(t, err)
+			return data
+		}
+	}
+	t.Fatalf("zip member %q not found", member)
+	return nil
+}
+
+func dtoToSourceBlocks(items []officePython312BlockDTO) []types.SourceBlock {
+	blocks := make([]types.SourceBlock, len(items))
+	for i, item := range items {
+		blocks[i] = types.SourceBlock{
+			Start:   item.Start,
+			End:     item.End,
+			Locator: item.Locator,
+		}
+	}
+	return blocks
+}
+
+var imageRefRe = regexp.MustCompile(`!\[\]\((images/[^)]+)\)`)
+
+func TestOfficePython312FixturesProcessAndPersistLocators(t *testing.T) {
+	bundle := loadOfficePython312Bundle(t)
+
+	for idx, rec := range bundle.Records {
+		engineLabel := rec.ParserEngine
+		if engineLabel == "" {
+			engineLabel = "default"
+		}
+		caseName := fmt.Sprintf("%02d_%s_as_%s_%s", idx, rec.OriginalFile, rec.UploadType, engineLabel)
+
+		t.Run(caseName, func(t *testing.T) {
+			h := newOfficeServiceHarness(t)
+			ctx := h.writeCtx()
+
+			orig, ok := bundle.Originals[rec.OriginalFile]
+			require.True(t, ok)
+			origBytes := decodeOfficeOriginal(t, orig)
+
+			uploadName := fmt.Sprintf("sample-%02d.%s", idx, rec.UploadType)
+			fh := newOfficeMultipartHeader(t, uploadName, origBytes)
+
+			var complexPNG []byte
+			var complexImgRef string
+			if rec.OriginalFile == "complex.docx" {
+				complexPNG = extractZipMember(t, origBytes, "word/media/image1.png")
+				m := imageRefRe.FindStringSubmatch(rec.Content)
+				require.Len(t, m, 2)
+				complexImgRef = m[1]
+			}
+
+			h.docReader.handler = func(req *types.ReadRequest) (*types.ReadResult, error) {
+				require.Equal(t, rec.UploadType, req.FileType)
+				require.Equal(t, rec.ParserEngine, req.ParserEngine)
+				got256 := sha256.Sum256(req.FileContent)
+				require.Equal(t, orig.SHA256, hex.EncodeToString(got256[:]))
+
+				res := &types.ReadResult{
+					MarkdownContent: rec.Content,
+					SourceBlocks:    dtoToSourceBlocks(rec.SourceBlocks),
+				}
+				if complexImgRef != "" {
+					res.ImageRefs = []types.ImageRef{{
+						Filename:    "image1.png",
+						OriginalRef: complexImgRef,
+						MimeType:    "image/png",
+						ImageData:   complexPNG,
+						IsOriginal:  true,
+					}}
+				}
+				return res, nil
+			}
+
+			overrides := &types.KnowledgeProcessOverrides{
+				ParserEngineRules: []types.ParserEngineRule{{
+					FileTypes: []string{rec.UploadType},
+					Engine:    rec.ParserEngine,
+				}},
+			}
+
+			knowledge, err := h.svc.CreateKnowledgeFromFile(
+				ctx, h.kb.ID, fh, nil, nil, "", nil, "", overrides,
+			)
+			require.NoError(t, err)
+			require.Equal(t, orig.MD5, knowledge.FileHash, "Knowledge.FileHash must remain original MD5")
+			require.NotEqual(t, orig.SHA256, knowledge.FileHash)
+
+			tasks := h.queue.takeDocumentProcessTasks()
+			require.Len(t, tasks, 1)
+			require.NoError(t, h.svc.ProcessDocument(context.Background(), tasks[0]))
+
+			var refreshed types.Knowledge
+			require.NoError(t, h.db.First(&refreshed, "id = ?", knowledge.ID).Error)
+			require.Equal(t, orig.MD5, refreshed.FileHash)
+			require.NotEqual(t, types.ParseStatusFailed, refreshed.ParseStatus)
+
+			chunks, err := h.chunkRepo.ListChunksByKnowledgeID(ctx, h.tenant.ID, knowledge.ID)
+			require.NoError(t, err)
+			require.NotEmpty(t, chunks)
+
+			var combinedLocs types.SourceLocators
+			var combinedContent strings.Builder
+			for _, c := range chunks {
+				require.NotEmpty(t, c.SourceLocators, "persisted chunk must carry source locators")
+				combinedContent.WriteString(c.Content)
+				for _, loc := range c.SourceLocators {
+					assert.Equal(t, refreshed.FileHash, loc.SourceHash, "SourceHash must equal Knowledge.FileHash MD5")
+					assert.Equal(t, "exact", loc.Mapping)
+					assert.False(t, loc.Partial)
+					combinedLocs = append(combinedLocs, loc)
+				}
+			}
+
+			quotes := joinLocatorQuotes(combinedLocs)
+			switch rec.OriginalFile {
+			case "control.doc":
+				require.Len(t, combinedLocs, 4)
+				assert.Equal(t, []types.SourceLocator{
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 1, Quote: "# Weku Office 控制样本"},
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 2, Quote: "中文段落：网络预约出租汽车平台应当建立安全管理制度。"},
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 3, Quote: "数字核对：1234567.89"},
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 4, Quote: "字段数值等级三级"},
+				}, []types.SourceLocator(combinedLocs))
+			case "control.docx":
+				require.Len(t, combinedLocs, 5)
+				assert.Equal(t, []types.SourceLocator{
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 1, Quote: "# Weku Office 控制样本"},
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 2, Quote: "中文段落：网络预约出租汽车平台应当建立安全管理制度。"},
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 3, Quote: "数字核对：1234567.89"},
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 4, Quote: "| 字段 | 数值 |"},
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 4, Quote: "| 等级 | 三级 |"},
+				}, []types.SourceLocator(combinedLocs))
+			case "control.ppt":
+				assert.Equal(t, []types.SourceLocator{
+					{Type: types.SourceLocatorSlide, Mapping: "exact", SourceHash: orig.MD5, Slide: 1, Quote: "第一页标题 中文正文第一页"},
+					{Type: types.SourceLocatorSlide, Mapping: "exact", SourceHash: orig.MD5, Slide: 2, Quote: "第二页标题 | 字段 | 数值 | | 编号 | WL-20261130-0001 |"},
+				}, []types.SourceLocator(combinedLocs))
+			case "control.pptx":
+				assert.Equal(t, []types.SourceLocator{
+					{Type: types.SourceLocatorSlide, Mapping: "exact", SourceHash: orig.MD5, Slide: 1, Quote: "# 第一页标题 中文正文第一页"},
+					{Type: types.SourceLocatorSlide, Mapping: "exact", SourceHash: orig.MD5, Slide: 2, Quote: "# 第二页标题 | 字段 | 数值 | | 编号 | WL-20261130-0001 |"},
+				}, []types.SourceLocator(combinedLocs))
+			case "complex.docx":
+				assert.NotContains(t, combinedContent.String(), complexImgRef, "image URL should be rewritten by ImageResolver")
+				assert.Contains(t, combinedContent.String(), "resource://", "rewritten image URL should appear in chunk content")
+				assert.Equal(t, []types.SourceLocator{
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 1, Quote: "# 😀 第一章 & 总则"},
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 2, Quote: "正文实体 A & B；数字边界 13% 与 -5%。"},
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 3, Quote: "| Control | Value | | --- | --- |"},
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 3, Quote: "| Reference | 13% |"},
+				}, []types.SourceLocator(combinedLocs))
+				assert.NotContains(t, quotes, "resource://")
+			}
+
+			// Verify original /download path returns exact original bytes (SHA256 unchanged).
+			rc, downloadName, err := h.svc.GetKnowledgeFile(ctx, knowledge.ID)
+			require.NoError(t, err)
+			defer rc.Close()
+			downloaded, err := io.ReadAll(rc)
+			require.NoError(t, err)
+			assert.Equal(t, uploadName, downloadName)
+			assert.Len(t, downloaded, orig.Bytes)
+			dl256 := sha256.Sum256(downloaded)
+			assert.Equal(t, orig.SHA256, hex.EncodeToString(dl256[:]))
+		})
+	}
+}
+
+func makeNonIconTestPNG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 64, 64))
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 64; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 30, G: 120, B: 200, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	require.NoError(t, png.Encode(&buf, img))
+	return buf.Bytes()
+}
+
+func TestProcessDocumentRewritesTableEntitiesAndImageURLsPreservingLocators(t *testing.T) {
+	bundle := loadOfficePython312Bundle(t)
+	orig := bundle.Originals["complex.docx"]
+	origBytes := decodeOfficeOriginal(t, orig)
+	rewritePNG := makeNonIconTestPNG(t)
+
+	var complexRec officePython312Record
+	var found bool
+	for _, r := range bundle.Records {
+		if r.OriginalFile == "complex.docx" && r.ParserEngine == "" {
+			complexRec = r
+			found = true
+			break
+		}
+	}
+	require.True(t, found)
+
+	m := imageRefRe.FindStringSubmatch(complexRec.Content)
+	require.Len(t, m, 2)
+	imgRef := m[1]
+
+	// Build a parser output with CRLF, HTML entity (&amp;), HTML table markup,
+	// and an image reference inside the paragraph/document so knowledge_process
+	// exercises NormalizeLineEndings + NormalizeHTMLTables + ImageResolver + RemapBlocks.
+	parsed := strings.Replace(
+		complexRec.Content,
+		"| Control | Value |\n| --- | --- |\n| Reference | 13% |",
+		"<table><tr><th>Control</th><th>Value</th></tr><tr><td>Reference</td><td>13%</td></tr></table>",
+		1,
+	)
+	parsed = strings.Replace(parsed, "A & B", "A &amp; B", 1)
+	parsed = strings.ReplaceAll(parsed, "\n", "\r\n")
+
+	findBlock := func(sub string, block int) types.SourceBlock {
+		idx := strings.Index(parsed, sub)
+		require.GreaterOrEqual(t, idx, 0, "substring %q not found", sub)
+		start := len([]rune(parsed[:idx]))
+		end := start + len([]rune(sub))
+		return types.SourceBlock{
+			Start: start,
+			End:   end,
+			Locator: types.SourceLocator{
+				Type:    types.SourceLocatorDocx,
+				Block:   block,
+				Mapping: "exact",
+			},
+		}
+	}
+
+	parsedBlocks := []types.SourceBlock{
+		findBlock("# 😀 第一章 & 总则", 1),
+		findBlock("正文实体 A &amp; B；数字边界 13% 与 -5%。", 2),
+		findBlock("<table><tr><th>Control</th><th>Value</th></tr><tr><td>Reference</td><td>13%</td></tr></table>", 3),
+	}
+
+	h := newOfficeServiceHarness(t)
+	ctx := h.writeCtx()
+	fh := newOfficeMultipartHeader(t, "complex-rewrite.docx", origBytes)
+
+	h.docReader.handler = func(_ *types.ReadRequest) (*types.ReadResult, error) {
+		return &types.ReadResult{
+			MarkdownContent: parsed,
+			SourceBlocks:    parsedBlocks,
+			ImageRefs: []types.ImageRef{{
+				Filename:    "image1.png",
+				OriginalRef: imgRef,
+				MimeType:    "image/png",
+				ImageData:   rewritePNG,
+			}},
+		}, nil
+	}
+
+	knowledge, err := h.svc.CreateKnowledgeFromFile(ctx, h.kb.ID, fh, nil, nil, "", nil, "", nil)
+	require.NoError(t, err)
+	require.Equal(t, orig.MD5, knowledge.FileHash)
+
+	tasks := h.queue.takeDocumentProcessTasks()
+	require.Len(t, tasks, 1)
+	require.NoError(t, h.svc.ProcessDocument(context.Background(), tasks[0]))
+
+	chunks, err := h.chunkRepo.ListChunksByKnowledgeID(ctx, h.tenant.ID, knowledge.ID)
+	require.NoError(t, err)
+	require.NotEmpty(t, chunks)
+
+	var combinedContent strings.Builder
+	var locs types.SourceLocators
+	for _, c := range chunks {
+		combinedContent.WriteString(c.Content)
+		locs = append(locs, c.SourceLocators...)
+	}
+	assert.Contains(t, combinedContent.String(), "resource://")
+	assert.NotContains(t, combinedContent.String(), "<table>")
+	assert.NotContains(t, combinedContent.String(), imgRef)
+
+	require.NotEmpty(t, locs)
+	for _, loc := range locs {
+		assert.Equal(t, orig.MD5, loc.SourceHash)
+		assert.Equal(t, "exact", loc.Mapping)
+		assert.False(t, loc.Partial)
+	}
+	quotes := joinLocatorQuotes(locs)
+	assert.Contains(t, quotes, "😀 第一章 & 总则")
+	assert.Contains(t, quotes, "正文实体 A & B；数字边界 13% 与 -5%。")
+	assert.Contains(t, quotes, "Control")
+	assert.Contains(t, quotes, "Reference")
+	assert.Contains(t, quotes, "13%")
+}
+
+func TestOfficeEmptySourceBlocksAndOLEFallbackDoNotFabricateOrBreakOriginal(t *testing.T) {
+	bundle := loadOfficePython312Bundle(t)
+
+	cases := []struct {
+		name       string
+		origKey    string
+		uploadType string
+		rawBytes   []byte
+		markdown   string
+	}{
+		{
+			name:       "doc_antiword_empty_blocks",
+			origKey:    "control.doc",
+			uploadType: "doc",
+			markdown:   "antiword fallback plain text without blocks",
+		},
+		{
+			name:       "ppt_empty_blocks",
+			origKey:    "control.ppt",
+			uploadType: "ppt",
+			markdown:   "ppt fallback text without blocks",
+		},
+		{
+			name:       "ole_doc_uploaded_as_docx_empty_blocks",
+			origKey:    "control.doc",
+			uploadType: "docx",
+			markdown:   "ole mislabeled as docx fallback text",
+		},
+		{
+			name:       "ole_ppt_uploaded_as_pptx_empty_blocks",
+			origKey:    "control.ppt",
+			uploadType: "pptx",
+			markdown:   "ole mislabeled as pptx fallback text",
+		},
+		{
+			name:       "zip_pptx_uploaded_as_ppt_empty_blocks",
+			origKey:    "control.pptx",
+			uploadType: "ppt",
+			markdown:   "zip mislabeled as ppt fallback text",
+		},
+		{
+			name:       "corrupt_bad_docx_empty_blocks",
+			uploadType: "docx",
+			rawBytes:   []byte("PK\x03\x04not-a-valid-zip-archive"),
+			markdown:   "corrupted docx fallback text",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newOfficeServiceHarness(t)
+			ctx := h.writeCtx()
+
+			var origBytes []byte
+			var wantMD5, wantSHA256 string
+			if tc.origKey != "" {
+				orig := bundle.Originals[tc.origKey]
+				origBytes = decodeOfficeOriginal(t, orig)
+				wantMD5 = orig.MD5
+				wantSHA256 = orig.SHA256
+			} else {
+				origBytes = tc.rawBytes
+				sumMD5 := md5.Sum(origBytes)
+				wantMD5 = hex.EncodeToString(sumMD5[:])
+				sum256 := sha256.Sum256(origBytes)
+				wantSHA256 = hex.EncodeToString(sum256[:])
+			}
+			fileName := tc.name + "." + tc.uploadType
+			fh := newOfficeMultipartHeader(t, fileName, origBytes)
+
+			h.docReader.handler = func(_ *types.ReadRequest) (*types.ReadResult, error) {
+				return &types.ReadResult{
+					MarkdownContent: tc.markdown,
+					SourceBlocks:    nil,
+				}, nil
+			}
+
+			knowledge, err := h.svc.CreateKnowledgeFromFile(ctx, h.kb.ID, fh, nil, nil, "", nil, "", nil)
+			require.NoError(t, err)
+			require.Equal(t, wantMD5, knowledge.FileHash)
+
+			tasks := h.queue.takeDocumentProcessTasks()
+			require.Len(t, tasks, 1)
+			require.NoError(t, h.svc.ProcessDocument(context.Background(), tasks[0]))
+
+			var refreshed types.Knowledge
+			require.NoError(t, h.db.First(&refreshed, "id = ?", knowledge.ID).Error)
+			assert.NotEqual(t, types.ParseStatusFailed, refreshed.ParseStatus)
+
+			chunks, err := h.chunkRepo.ListChunksByKnowledgeID(ctx, h.tenant.ID, knowledge.ID)
+			require.NoError(t, err)
+			require.NotEmpty(t, chunks)
+			for _, c := range chunks {
+				assert.Empty(t, c.SourceLocators, "must not fabricate source locators when docreader returned empty blocks")
+			}
+
+			// Original file remains downloadable and SHA256-identical.
+			rc, dlName, err := h.svc.GetKnowledgeFile(ctx, knowledge.ID)
+			require.NoError(t, err)
+			defer rc.Close()
+			dlBytes, err := io.ReadAll(rc)
+			require.NoError(t, err)
+			assert.Equal(t, fileName, dlName)
+			dl256 := sha256.Sum256(dlBytes)
+			assert.Equal(t, wantSHA256, hex.EncodeToString(dl256[:]))
+		})
+	}
+}
+
+func TestOfficeMultiChunkSplitAssignsPerChunkLocators(t *testing.T) {
+	bundle := loadOfficePython312Bundle(t)
+
+	// Select one slide fixture and complex.docx, force smaller chunks so each
+	// chunk carries only the locators overlapping its own rune range.
+	var pptRec, complexRec officePython312Record
+	for _, r := range bundle.Records {
+		if r.OriginalFile == "control.ppt" && r.ParserEngine == "" {
+			pptRec = r
+		}
+		if r.OriginalFile == "complex.docx" && r.ParserEngine == "" {
+			complexRec = r
+		}
+	}
+
+	t.Run("ppt_slides_split_across_chunks", func(t *testing.T) {
+		h := newOfficeServiceHarness(t)
+		require.NoError(t, h.db.Model(&types.KnowledgeBase{}).
+			Where("id = ?", h.kb.ID).
+			Update("chunking_config", types.ChunkingConfig{ChunkSize: 60, ChunkOverlap: 0}).Error)
+		ctx := h.writeCtx()
+
+		orig := bundle.Originals[pptRec.OriginalFile]
+		origBytes := decodeOfficeOriginal(t, orig)
+		fh := newOfficeMultipartHeader(t, "multi-slide.ppt", origBytes)
+		h.docReader.handler = func(_ *types.ReadRequest) (*types.ReadResult, error) {
+			return &types.ReadResult{
+				MarkdownContent: pptRec.Content,
+				SourceBlocks:    dtoToSourceBlocks(pptRec.SourceBlocks),
+			}, nil
+		}
+
+		knowledge, err := h.svc.CreateKnowledgeFromFile(ctx, h.kb.ID, fh, nil, nil, "", nil, "", nil)
+		require.NoError(t, err)
+		tasks := h.queue.takeDocumentProcessTasks()
+		require.Len(t, tasks, 1)
+		require.NoError(t, h.svc.ProcessDocument(context.Background(), tasks[0]))
+
+		chunks, err := h.chunkRepo.ListChunksByKnowledgeID(ctx, h.tenant.ID, knowledge.ID)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, len(chunks), 2)
+
+		var sawSlide1Only, sawSlide2WithToken bool
+		for _, c := range chunks {
+			for _, loc := range c.SourceLocators {
+				assert.Equal(t, types.SourceLocatorSlide, loc.Type)
+				assert.Equal(t, orig.MD5, loc.SourceHash)
+				assert.Equal(t, "exact", loc.Mapping)
+			}
+			if len(c.SourceLocators) == 1 && c.SourceLocators[0].Slide == 1 {
+				sawSlide1Only = true
+				assert.Contains(t, c.SourceLocators[0].Quote, "第一页标题")
+			}
+			if len(c.SourceLocators) == 1 && c.SourceLocators[0].Slide == 2 &&
+				strings.Contains(c.Content, "WL-20261130-0001") {
+				sawSlide2WithToken = true
+				assert.Contains(t, c.SourceLocators[0].Quote, "WL-20261130-0001")
+			}
+		}
+		assert.True(t, sawSlide1Only, "expected a chunk mapped exclusively to slide 1")
+		assert.True(t, sawSlide2WithToken, "expected a slide-2 chunk with WL-20261130-0001 quote")
+	})
+
+	t.Run("complex_docx_blocks_split_across_chunks", func(t *testing.T) {
+		h := newOfficeServiceHarness(t)
+		require.NoError(t, h.db.Model(&types.KnowledgeBase{}).
+			Where("id = ?", h.kb.ID).
+			Update("chunking_config", types.ChunkingConfig{ChunkSize: 45, ChunkOverlap: 0}).Error)
+		ctx := h.writeCtx()
+
+		orig := bundle.Originals[complexRec.OriginalFile]
+		origBytes := decodeOfficeOriginal(t, orig)
+		complexPNG := extractZipMember(t, origBytes, "word/media/image1.png")
+		m := imageRefRe.FindStringSubmatch(complexRec.Content)
+		require.Len(t, m, 2)
+
+		fh := newOfficeMultipartHeader(t, "multi-complex.docx", origBytes)
+		h.docReader.handler = func(_ *types.ReadRequest) (*types.ReadResult, error) {
+			return &types.ReadResult{
+				MarkdownContent: complexRec.Content,
+				SourceBlocks:    dtoToSourceBlocks(complexRec.SourceBlocks),
+				ImageRefs: []types.ImageRef{{
+					Filename:    "image1.png",
+					OriginalRef: m[1],
+					MimeType:    "image/png",
+					ImageData:   complexPNG,
+					IsOriginal:  true,
+				}},
+			}, nil
+		}
+
+		knowledge, err := h.svc.CreateKnowledgeFromFile(ctx, h.kb.ID, fh, nil, nil, "", nil, "", nil)
+		require.NoError(t, err)
+		tasks := h.queue.takeDocumentProcessTasks()
+		require.Len(t, tasks, 1)
+		require.NoError(t, h.svc.ProcessDocument(context.Background(), tasks[0]))
+
+		chunks, err := h.chunkRepo.ListChunksByKnowledgeID(ctx, h.tenant.ID, knowledge.ID)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, len(chunks), 2)
+
+		seenBlocks := map[int]bool{}
+		for _, c := range chunks {
+			for _, loc := range c.SourceLocators {
+				assert.Equal(t, types.SourceLocatorDocx, loc.Type)
+				assert.Equal(t, orig.MD5, loc.SourceHash)
+				assert.Equal(t, "exact", loc.Mapping)
+				seenBlocks[loc.Block] = true
+			}
+		}
+		assert.True(t, seenBlocks[1])
+		assert.True(t, seenBlocks[2])
+		assert.True(t, seenBlocks[3])
+	})
+}
+
+func joinLocatorQuotes(locs types.SourceLocators) string {
+	parts := make([]string, len(locs))
+	for i, loc := range locs {
+		parts[i] = loc.Quote
+	}
+	return strings.Join(parts, " ")
+}
