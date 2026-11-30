@@ -647,12 +647,17 @@ func TestKnowledgeDeleteKeepsRowVisibleWhenImportedCopyRemovalFails(t *testing.T
 	require.NoError(t, f.db.Model(&types.Knowledge{}).Where("id = ?", "doc").Updates(map[string]any{
 		"file_path": "local://7/docs/doc.md",
 	}).Error)
+	f.files.beforeDelete = func() {
+		_, err := f.repo.GetKnowledgeByID(f.ctx, 7, "doc")
+		require.Error(t, err, "the row must be soft-deleted before removing its imported copy")
+	}
 
 	err := f.svc.DeleteKnowledge(f.ctx, "doc")
 	require.ErrorIs(t, err, f.files.deleteErr)
 	row, err := f.repo.GetKnowledgeByID(f.ctx, 7, "doc")
 	require.NoError(t, err, "failed physical cleanup must remain observable by the delete task")
-	require.Equal(t, types.ParseStatusDeleting, row.ParseStatus)
+	require.Equal(t, types.ParseStatusFailed, row.ParseStatus)
+	require.Contains(t, row.ErrorMessage, f.files.deleteErr.Error())
 	require.Equal(t, []string{"local://7/docs/doc.md"}, f.files.deleted)
 }
 

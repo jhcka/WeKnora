@@ -586,7 +586,10 @@ func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, sin
 		}
 	}
 	if wikiCleanupErr != nil {
-		return errors.Join(wikiCleanupErr, wg.Wait())
+		wikiCleanupErr = errors.Join(wikiCleanupErr, wg.Wait())
+		return errors.Join(wikiCleanupErr, s.repo.RestoreKnowledgeAfterDeleteFailure(
+			ctx, tenantInfo.ID, ids, wikiCleanupErr.Error(),
+		))
 	}
 
 	// 4. Delete all chunks associated with this knowledge
@@ -617,36 +620,38 @@ func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, sin
 	if err := wg.Wait(); err != nil {
 		return err
 	}
-	// Remove imported copies while their knowledge rows are still visible. If
-	// this fails, the delete task can report a failed state and retry by ID.
-	// Local storage deletion is idempotent so a retry after a later DB failure
-	// can safely finish the operation.
+	for _, knowledgeID := range ids {
+		if err := s.repo.DeleteKnowledgeTagRelations(ctx, knowledgeID); err != nil {
+			logger.Warnf(ctx, "Failed to delete tag relations for knowledge %s: %v", knowledgeID, err)
+		}
+	}
+	// Delete the rows before physical copies so cleanup callbacks and other workers
+	// cannot observe a live source while its backing file is being removed.
+	if !plan.rowsDeleted {
+		if err := s.repo.DeleteKnowledgeList(ctx, tenantInfo.ID, ids); err != nil {
+			return err
+		}
+	}
+	var fileCleanupErr error
 	for _, knowledge := range knowledgeList {
 		if knowledge.FilePath == "" {
 			continue
 		}
 		fSvc := kbFileServices[knowledge.KnowledgeBaseID]
 		if fSvc == nil {
-			return fmt.Errorf("no file service for knowledge %s", knowledge.ID)
+			fileCleanupErr = errors.Join(fileCleanupErr, fmt.Errorf("no file service for knowledge %s", knowledge.ID))
+			continue
 		}
 		if err := fSvc.DeleteFile(ctx, knowledge.FilePath); err != nil {
-			return fmt.Errorf("delete imported copy for knowledge %s: %w", knowledge.ID, err)
+			fileCleanupErr = errors.Join(fileCleanupErr,
+				fmt.Errorf("delete imported copy for knowledge %s: %w", knowledge.ID, err))
 		}
 	}
-	for _, knowledgeID := range ids {
-		if err := s.repo.DeleteKnowledgeTagRelations(ctx, knowledgeID); err != nil {
-			logger.Warnf(ctx, "Failed to delete tag relations for knowledge %s: %v", knowledgeID, err)
-		}
-	}
-	// 6. Delete the knowledge rows FIRST, then drop their physical files. See
-	// Deferring file removal until the rows are
-	// gone avoids "file missing but row present" zombies that break reparse /
-	// re-delete when an earlier cleanup step failed (issue #2192). A failure below
-	// only orphans storage.
-	if !plan.rowsDeleted {
-		if err := s.repo.DeleteKnowledgeList(ctx, tenantInfo.ID, ids); err != nil {
-			return err
-		}
+	if fileCleanupErr != nil {
+		restoreErr := s.repo.RestoreKnowledgeAfterDeleteFailure(
+			ctx, tenantInfo.ID, ids, fileCleanupErr.Error(),
+		)
+		return errors.Join(fileCleanupErr, restoreErr)
 	}
 
 	storageAdjust := int64(0)

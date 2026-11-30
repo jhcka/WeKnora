@@ -73,6 +73,7 @@ func TestKnowledgeDeleteReportsWikiSourceLookupFailure(t *testing.T) {
 	require.ErrorIs(t, err, listErr)
 	row, err := f.repo.GetKnowledgeByID(f.ctx, 7, "doc")
 	require.NoError(t, err, "Wiki cleanup failure must remain visible to the delete task")
-	require.Equal(t, types.ParseStatusDeleting, row.ParseStatus)
+	require.Equal(t, types.ParseStatusFailed, row.ParseStatus)
+	require.Contains(t, row.ErrorMessage, listErr.Error())
 	require.Empty(t, f.files.deleted)
 }

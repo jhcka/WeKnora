@@ -273,6 +273,8 @@ type KnowledgeRepository interface {
 	UpdateKnowledgeBatch(ctx context.Context, knowledgeList []*types.Knowledge) error
 	DeleteKnowledge(ctx context.Context, tenantID uint64, id string) error
 	DeleteKnowledgeList(ctx context.Context, tenantID uint64, ids []string) error
+	// RestoreKnowledgeAfterDeleteFailure makes failed physical cleanup visible and retryable.
+	RestoreKnowledgeAfterDeleteFailure(ctx context.Context, tenantID uint64, ids []string, message string) error
 	GetKnowledgeBatch(ctx context.Context, tenantID uint64, ids []string) ([]*types.Knowledge, error)
 	// GetKnowledgeBatchByIDOnly returns knowledge by IDs without tenant filter
 	// (for shared-KB resolution; callers check permissions on every row).

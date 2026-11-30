@@ -389,6 +389,19 @@ func (r *knowledgeRepository) DeleteKnowledgeList(ctx context.Context, tenantID 
 	return r.db.WithContext(ctx).Where("tenant_id = ? AND id in ?", tenantID, ids).Delete(&types.Knowledge{}).Error
 }
 
+// RestoreKnowledgeAfterDeleteFailure exposes rows whose imported copies could not be removed.
+func (r *knowledgeRepository) RestoreKnowledgeAfterDeleteFailure(
+	ctx context.Context, tenantID uint64, ids []string, message string,
+) error {
+	return r.db.WithContext(ctx).Unscoped().Model(&types.Knowledge{}).
+		Where("tenant_id = ? AND id IN ?", tenantID, ids).
+		Updates(map[string]any{
+			"deleted_at":    nil,
+			"parse_status":  types.ParseStatusFailed,
+			"error_message": message,
+		}).Error
+}
+
 // GetKnowledgeBatch gets knowledge in batch
 func (r *knowledgeRepository) GetKnowledgeBatch(
 	ctx context.Context, tenantID uint64, ids []string,
