@@ -30,8 +30,8 @@ import {
   hasOle2Signature,
   isWordOrPptOfficeSource,
   prettyPrintJson,
-  resolveFilePreviewExt,
   resolvePreviewKind,
+  resolveSourcePreviewExt,
   shouldPrettyPrintJson,
   sniffPreview,
   isValidUTF8,
@@ -566,7 +566,7 @@ async function loadPreview() {
   error.value = '';
   htmlViewMode.value = allowsHtmlScriptPreview() ? 'render' : 'source';
 
-  let ft = resolveFilePreviewExt(props.fileName, props.fileType);
+  let ft = resolveSourcePreviewExt(props.fileName, props.fileType);
   previewType.value = resolvePreviewKind(ft);
 
   try {

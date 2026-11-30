@@ -393,6 +393,11 @@ test('truncated OLE magic and OOXML-mislabeled-as-ppt stay generic unsupported w
       sourceBlob: new Blob([pptxBytes]),
       fileName: 'actually-zip.ppt',
       fileType: 'ppt',
+      locate: {
+        token: 1,
+        locators: [{ type: 'slide', slide: 2, mapping: 'exact', quote: 'Slide two quote' }],
+        quotes: ['Slide two quote'],
+      },
     },
   })
   t.after(mFakePpt.dispose)
@@ -402,6 +407,11 @@ test('truncated OLE magic and OOXML-mislabeled-as-ppt stay generic unsupported w
   assert.equal(mFakePpt.vm.value.unsupportedReason, '')
   assert.ok(mFakePpt.text().includes('preview.unsupported'))
   assert.ok(!mFakePpt.text().includes('preview.legacyOfficeUnsupported'))
+  assert.deepEqual({ ...mFakePpt.locatedEvents.at(-1) }, {
+    found: false,
+    precise: false,
+    reason: 'unsupported',
+  })
 })
 
 test('authentic native .docx and .pptx still reach native renderers', async t => {
@@ -454,6 +464,56 @@ test('OLE2 .xls spreadsheet still renders natively via SheetJS and is not blocke
   assert.equal(m.vm.value.unsupportedReason, '')
   assert.ok(m.vm.value.excelHtml.includes('OLE-XLS'))
   assert.ok(m.vm.value.excelHtml.includes('42'))
+
+  // Specific xls / Excel MIME must win over misleading .docx display filename even for BIFF8 OLE bytes.
+  const wbConflict = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(wbConflict, XLSX.utils.aoa_to_sheet([['Metric', 'Value'], ['REAL_EXCEL', '42']]), 'Sheet1')
+  const conflictBytes = new Uint8Array(XLSX.write(wbConflict, { type: 'buffer', bookType: 'xls' }))
+  assert.equal(filePreview.hasOle2Signature(conflictBytes), true)
+  for (const fileType of ['xls', 'application/vnd.ms-excel']) {
+    const mConflict = mountPreview({
+      initialProps: {
+        sourceBlob: new Blob([conflictBytes]),
+        fileName: 'report.docx',
+        fileType,
+      },
+    })
+    t.after(mConflict.dispose)
+    await flush()
+    assert.equal(mConflict.docxCalls.length, 0, `${fileType}: xls must never hit docx-preview`)
+    assert.equal(mConflict.vm.value.previewType, 'excel', `${fileType}: specific xls must render as excel despite .docx display name`)
+    assert.equal(mConflict.vm.value.unsupportedReason, '')
+    assert.ok(mConflict.vm.value.excelHtml.includes('REAL_EXCEL'))
+  }
+})
+
+test('generic octet-stream metadata falls back consistently across all four Word/PPT extensions by inspecting actual bytes', async t => {
+  const docOle = originalBytes('control.doc')
+  const pptOle = originalBytes('control.ppt')
+  const docxZip = originalBytes('control.docx')
+  const pptxZip = originalBytes('control.pptx')
+
+  for (const spec of [
+    { fileName: 'contract.doc', bytes: docOle, expectType: 'unsupported', expectReason: 'legacy-office', expectDocx: 0, expectPptx: 0 },
+    { fileName: 'fake.docx', bytes: docOle, expectType: 'unsupported', expectReason: 'legacy-office', expectDocx: 0, expectPptx: 0 },
+    { fileName: 'real.docx', bytes: docxZip, expectType: 'docx', expectReason: '', expectDocx: 1, expectPptx: 0 },
+    { fileName: 'deck.ppt', bytes: pptOle, expectType: 'unsupported', expectReason: 'legacy-office', expectDocx: 0, expectPptx: 0 },
+    { fileName: 'real.pptx', bytes: pptxZip, expectType: 'pptx', expectReason: '', expectDocx: 0, expectPptx: 1 },
+  ]) {
+    const m = mountPreview({
+      initialProps: {
+        sourceBlob: new Blob([spec.bytes], { type: 'application/octet-stream' }),
+        fileName: spec.fileName,
+        fileType: 'application/octet-stream',
+      },
+    })
+    t.after(m.dispose)
+    await flush()
+    assert.equal(m.vm.value.previewType, spec.expectType, spec.fileName)
+    assert.equal(m.vm.value.unsupportedReason, spec.expectReason, spec.fileName)
+    assert.equal(m.docxCalls.length, spec.expectDocx, spec.fileName)
+    assert.equal(m.pptxPrepCalls.length, spec.expectPptx, spec.fileName)
+  }
 })
 
 test('unavailable/stale locate hides invalidated positions and quotes and emits unavailable', async t => {

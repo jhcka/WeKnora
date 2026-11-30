@@ -70,7 +70,7 @@ import DocumentPreview from '@/components/document-preview.vue'
 import ArtifactFileIcon from '@/views/chat/components/ArtifactFileIcon.vue'
 import { getChunkByIdOnly, getKnowledgeDetails } from '@/api/knowledge-base/index'
 import { useChatResourcesStore } from '@/stores/chatResources'
-import { isKnownPreviewableFile, isLegacyOfficeFallbackFile } from '@/utils/filePreview'
+import { isKnownPreviewableExt, isWordOrPptOfficeSource, resolveSourcePreviewExt } from '@/utils/filePreview'
 import type { ReferenceSourceTarget } from '@/utils/referenceSources'
 import {
   locatorPages,
@@ -103,7 +103,7 @@ const chatResources = useChatResourcesStore()
 const kbName = ref('')
 
 type Mode = 'loading' | 'file' | 'web' | 'none'
-type Status = 'idle' | 'locating' | 'found' | 'page' | 'block' | 'ambiguous' | 'stale' | 'missing' | 'partial' | 'unsupported'
+type Status = 'idle' | 'locating' | 'found' | 'page' | 'block' | 'ambiguous' | 'stale' | 'missing' | 'partial' | 'unsupported' | 'generic-unsupported'
 
 const mode = ref<Mode>('loading')
 const toolbarSlot = ref<HTMLElement | null>(null)
@@ -158,6 +158,8 @@ const statusText = computed(() => {
       return t('chat.referenceSourceNotFound')
     case 'unsupported':
       return t('preview.legacyOfficeStatus')
+    case 'generic-unsupported':
+      return t('preview.unsupported')
     default:
       return ''
   }
@@ -292,10 +294,11 @@ function resolveMode(): Mode {
   const type = (meta.knowledgeType || meta.fileType || '').toLowerCase()
   if (type === 'faq' || props.target.chunkType === 'faq') return 'none'
   if (isManual.value) return 'file'
+  const effectiveExt = resolveSourcePreviewExt(meta.fileName, meta.fileType)
   if (
     (meta.fileName || meta.fileType) &&
-    (isKnownPreviewableFile(meta.fileName, meta.fileType) ||
-      isLegacyOfficeFallbackFile(meta.fileName, meta.fileType))
+    (isKnownPreviewableExt(effectiveExt) ||
+      isWordOrPptOfficeSource(meta.fileName, meta.fileType))
   ) {
     return 'file'
   }
@@ -349,6 +352,7 @@ function onLocated(result: { found: boolean; precise: boolean; page?: number; gr
   if (result.reason === 'ambiguous') status.value = 'ambiguous'
   else if (result.reason === 'partial' && result.found) status.value = 'partial'
   else if (result.reason === 'legacy-office-unsupported') status.value = 'unsupported'
+  else if (result.reason === 'unsupported') status.value = 'generic-unsupported'
   else if (result.reason) status.value = 'missing'
   else if (!result.found) status.value = 'missing'
   else if (result.granularity === 'block') status.value = 'block'

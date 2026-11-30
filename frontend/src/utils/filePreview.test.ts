@@ -220,3 +220,22 @@ test('legacy Word/PPT fallback helpers admit doc/ppt without claiming OOXML or b
   assert.equal(isWordOrPptOfficeSource('sheet.xls', 'xls'), false)
   assert.equal(isWordOrPptOfficeSource('sheet.xlsx', 'xlsx'), false)
 })
+
+test('office classification gives precedence to recognized specific fileType and falls back to filename only for absent/generic/unknown metadata', () => {
+  // Specific recognized non-Word/PPT fileType overrides misleading Word/PPT display filenames.
+  for (const specificType of ['xls', 'xlsx', 'application/vnd.ms-excel', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'pdf', 'text/plain']) {
+    for (const displayName of ['report.doc', 'report.docx', 'deck.ppt', 'deck.pptx']) {
+      assert.equal(isWordOrPptOfficeSource(displayName, specificType), false, `${specificType} + ${displayName}`)
+      assert.equal(isLegacyOfficeFallbackFile(displayName, specificType), false, `${specificType} + ${displayName}`)
+    }
+  }
+
+  // Absent, generic, or unknown metadata falls back consistently across all 4 Word/PPT extensions.
+  for (const genericType of ['', 'application/octet-stream', 'unknown']) {
+    for (const ext of ['doc', 'docx', 'ppt', 'pptx']) {
+      assert.equal(isWordOrPptOfficeSource(`sample.${ext}`, genericType), true, `${genericType} + sample.${ext}`)
+      const expectLegacy = ext === 'doc' || ext === 'ppt'
+      assert.equal(isLegacyOfficeFallbackFile(`sample.${ext}`, genericType), expectLegacy, `${genericType} + sample.${ext}`)
+    }
+  }
+})

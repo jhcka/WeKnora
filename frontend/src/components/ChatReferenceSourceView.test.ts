@@ -224,3 +224,81 @@ test('invalidated legacy doc citation stays unavailable and stale even when chil
     assert.ok(!rendered.includes('preview.legacyOfficeStatus'))
   }
 })
+
+test('generic unsupported reason from non-OLE .ppt renders generic unsupported copy without claiming missing, matched, or legacy binary', async t => {
+  const pptTarget: ReferenceSourceTarget = {
+    ...target,
+    knowledgeId: 'review-ppt',
+    knowledgeBaseId: 'kb-1',
+    knowledgeSource: 'upload',
+    fileName: 'actually-zip.ppt',
+    title: 'actually-zip.ppt',
+    content: 'Present quote',
+  }
+  const f = await fixture({
+    target: pptTarget,
+    details: { type: 'file', source: 'upload', file_type: 'ppt', file_name: 'actually-zip.ppt' },
+    chunk: { knowledge_id: 'review-ppt', content: 'Present quote', source_locators: [] },
+  })
+  t.after(f.dispose)
+  assert.ok(f.preview(), 'declared .ppt must mount DocumentPreview')
+  f.triggerLocated({ found: false, precise: false, reason: 'unsupported' })
+  await flush()
+
+  const rendered = nodeText(f.root)
+  assert.ok(rendered.includes('preview.unsupported'), `expected generic preview.unsupported in: ${rendered}`)
+  assert.ok(!rendered.includes('chat.referenceSourceNotFound'), `must not claim quote missing in: ${rendered}`)
+  assert.ok(!rendered.includes('preview.legacyOfficeStatus'), `must not claim legacy binary without OLE proof in: ${rendered}`)
+  assert.ok(!rendered.includes('chat.referenceSourceExact'), `must not claim exact match in: ${rendered}`)
+
+  // Unavailable/stale priority still wins even if child emits unsupported.
+  const staleF = await fixture({
+    target: pptTarget,
+    details: { type: 'file', source: 'upload', file_type: 'ppt', file_name: 'actually-zip.ppt', file_hash: 'new-hash' },
+    chunk: { knowledge_id: 'review-ppt', content: 'Present quote', source_locators: [{ type: 'slide', slide: 1, source_hash: 'old-hash', quote: 'Present quote' }] },
+  })
+  t.after(staleF.dispose)
+  staleF.triggerLocated({ found: false, precise: false, reason: 'unsupported' })
+  await flush()
+  assert.ok(nodeText(staleF.root).includes('chat.referenceSourceStale'))
+})
+
+test('parent resolveMode admits generic octet-stream metadata for all four Word/PPT extensions and keeps specific xls', async t => {
+  for (const fileName of ['contract.doc', 'contract.docx', 'deck.ppt', 'deck.pptx']) {
+    const genericTarget: ReferenceSourceTarget = {
+      ...target,
+      knowledgeId: `kb-generic-${fileName}`,
+      knowledgeBaseId: 'kb-1',
+      knowledgeSource: 'upload',
+      fileName,
+      title: fileName,
+      content: 'Cited passage',
+    }
+    const f = await fixture({
+      target: genericTarget,
+      details: { type: 'file', source: 'upload', file_type: 'application/octet-stream', file_name: fileName },
+      chunk: { knowledge_id: genericTarget.knowledgeId, content: 'Cited passage', source_locators: [] },
+    })
+    t.after(f.dispose)
+    assert.deepEqual(f.events, [], `${fileName} with application/octet-stream must not emit unavailable`)
+    assert.ok(f.preview(), `${fileName} with application/octet-stream must mount DocumentPreview`)
+  }
+
+  // Specific Excel MIME with conflicting Word display name still mounts preview with Excel type.
+  const xlsTarget: ReferenceSourceTarget = {
+    ...target,
+    knowledgeId: 'kb-xls-conflict',
+    knowledgeBaseId: 'kb-1',
+    knowledgeSource: 'upload',
+    fileName: 'report.docx',
+    title: 'report.docx',
+  }
+  const fXls = await fixture({
+    target: xlsTarget,
+    details: { type: 'file', source: 'upload', file_type: 'application/vnd.ms-excel', file_name: 'report.docx' },
+    chunk: { knowledge_id: 'kb-xls-conflict', content: 'Row 1', source_locators: [] },
+  })
+  t.after(fXls.dispose)
+  assert.ok(fXls.preview(), 'specific Excel MIME must mount preview even with .docx filename')
+  assert.equal(fXls.preview().fileType, 'application/vnd.ms-excel')
+})
