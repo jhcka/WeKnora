@@ -199,10 +199,12 @@ func (s *knowledgeService) DeleteKnowledge(ctx context.Context, id string) error
 //     created them). The retract handler re-queries ListPagesBySourceRef at
 //     run time, so even with an empty PageSlugs it will do the right thing —
 //     and at worst it's a cheap no-op.
-func (s *knowledgeService) cleanupWikiOnKnowledgeDelete(ctx context.Context, knowledge *types.Knowledge) {
-	if err := s.cleanupWikiReferences(ctx, knowledge, s.wikiChunkRefsForKnowledge(ctx, knowledge)); err != nil {
-		logger.Warnf(ctx, "wiki cleanup failed: %v", err)
+func (s *knowledgeService) cleanupWikiOnKnowledgeDelete(ctx context.Context, knowledge *types.Knowledge) error {
+	chunkRefs, err := s.wikiChunkRefsForKnowledge(ctx, knowledge)
+	if err != nil {
+		return err
 	}
+	return s.cleanupWikiReferences(ctx, knowledge, chunkRefs)
 }
 
 func (s *knowledgeService) cleanupWikiReferences(
@@ -322,14 +324,13 @@ func (s *knowledgeService) cleanupWikiReferences(
 	return cleanupErr
 }
 
-func (s *knowledgeService) wikiChunkRefsForKnowledge(ctx context.Context, knowledge *types.Knowledge) map[string]bool {
+func (s *knowledgeService) wikiChunkRefsForKnowledge(ctx context.Context, knowledge *types.Knowledge) (map[string]bool, error) {
 	if knowledge == nil || s.chunkRepo == nil {
-		return nil
+		return nil, nil
 	}
 	chunks, err := s.chunkRepo.ListAllChunksByKnowledgeID(ctx, knowledge.TenantID, knowledge.ID)
 	if err != nil {
-		logger.Warnf(ctx, "wiki cleanup: failed to list chunks for knowledge %s: %v", knowledge.ID, err)
-		return nil
+		return nil, fmt.Errorf("list source chunks for Wiki cleanup: %w", err)
 	}
 	refs := make(map[string]bool, len(chunks))
 	for _, chunk := range chunks {
@@ -338,7 +339,7 @@ func (s *knowledgeService) wikiChunkRefsForKnowledge(ctx context.Context, knowle
 		}
 		refs[chunk.ID] = true
 	}
-	return refs
+	return refs, nil
 }
 
 // scrubWikiPendingIngest removes queued WikiOpIngest entries for a knowledge
@@ -573,12 +574,19 @@ func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, sin
 	})
 
 	// 3. Clean wiki pages before deleting chunks so cleanup can still identify
-	// which chunk_refs belonged to each source document.
+	// which chunk_refs belonged to each source document. Do not continue to
+	// delete the source when Wiki cleanup has not been confirmed.
+	var wikiCleanupErr error
 	for _, knowledge := range knowledgeList {
 		kb := knowledgeBases[knowledge.KnowledgeBaseID]
 		if kb != nil && kb.IsWikiEnabled() {
-			s.cleanupWikiOnKnowledgeDelete(ctx, knowledge)
+			if err := s.cleanupWikiOnKnowledgeDelete(ctx, knowledge); err != nil {
+				wikiCleanupErr = errors.Join(wikiCleanupErr, fmt.Errorf("clean Wiki sources for knowledge %s: %w", knowledge.ID, err))
+			}
 		}
+	}
+	if wikiCleanupErr != nil {
+		return errors.Join(wikiCleanupErr, wg.Wait())
 	}
 
 	// 4. Delete all chunks associated with this knowledge
@@ -609,6 +617,22 @@ func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, sin
 	if err := wg.Wait(); err != nil {
 		return err
 	}
+	// Remove imported copies while their knowledge rows are still visible. If
+	// this fails, the delete task can report a failed state and retry by ID.
+	// Local storage deletion is idempotent so a retry after a later DB failure
+	// can safely finish the operation.
+	for _, knowledge := range knowledgeList {
+		if knowledge.FilePath == "" {
+			continue
+		}
+		fSvc := kbFileServices[knowledge.KnowledgeBaseID]
+		if fSvc == nil {
+			return fmt.Errorf("no file service for knowledge %s", knowledge.ID)
+		}
+		if err := fSvc.DeleteFile(ctx, knowledge.FilePath); err != nil {
+			return fmt.Errorf("delete imported copy for knowledge %s: %w", knowledge.ID, err)
+		}
+	}
 	for _, knowledgeID := range ids {
 		if err := s.repo.DeleteKnowledgeTagRelations(ctx, knowledgeID); err != nil {
 			logger.Warnf(ctx, "Failed to delete tag relations for knowledge %s: %v", knowledgeID, err)
@@ -627,12 +651,6 @@ func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, sin
 
 	storageAdjust := int64(0)
 	for _, knowledge := range knowledgeList {
-		if knowledge.FilePath != "" {
-			fSvc := kbFileServices[knowledge.KnowledgeBaseID]
-			if err := fSvc.DeleteFile(ctx, knowledge.FilePath); err != nil {
-				logger.GetLogger(ctx).WithField("error", err).Errorf("DeleteKnowledge delete file failed")
-			}
-		}
 		storageAdjust -= knowledge.StorageSize
 	}
 	// Delete extracted images per KB

@@ -153,6 +153,7 @@ func (r *documentTenantSpy) AdjustStorageUsed(_ context.Context, _ uint64, delta
 type documentFileSpy struct {
 	interfaces.FileService
 	deleted      []string
+	deleteErr    error
 	beforeDelete func()
 }
 
@@ -161,7 +162,7 @@ func (r *documentFileSpy) DeleteFile(_ context.Context, path string) error {
 		r.beforeDelete()
 	}
 	r.deleted = append(r.deleted, path)
-	return nil
+	return r.deleteErr
 }
 
 type documentWriteFixture struct {
@@ -638,6 +639,21 @@ func TestDeleteCheckpointRejectsChangedOrDeletedDocument(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestKnowledgeDeleteKeepsRowVisibleWhenImportedCopyRemovalFails(t *testing.T) {
+	f := newDocumentWriteFixture(t)
+	f.files.deleteErr = errors.New("disk full")
+	require.NoError(t, f.db.Model(&types.Knowledge{}).Where("id = ?", "doc").Updates(map[string]any{
+		"file_path": "local://7/docs/doc.md",
+	}).Error)
+
+	err := f.svc.DeleteKnowledge(f.ctx, "doc")
+	require.ErrorIs(t, err, f.files.deleteErr)
+	row, err := f.repo.GetKnowledgeByID(f.ctx, 7, "doc")
+	require.NoError(t, err, "failed physical cleanup must remain observable by the delete task")
+	require.Equal(t, types.ParseStatusDeleting, row.ParseStatus)
+	require.Equal(t, []string{"local://7/docs/doc.md"}, f.files.deleted)
 }
 
 func TestDocumentWritesRejectMoveInProgress(t *testing.T) {

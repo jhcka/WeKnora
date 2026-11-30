@@ -1,11 +1,23 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/stretchr/testify/require"
 )
+
+type deleteWikiListFailureRepo struct {
+	interfaces.WikiPageRepository
+	err error
+}
+
+func (r deleteWikiListFailureRepo) ListBySourceRef(context.Context, string, string) ([]*types.WikiPage, error) {
+	return nil, r.err
+}
 
 func TestRemoveChunkRefs(t *testing.T) {
 	got := removeChunkRefs(
@@ -48,4 +60,19 @@ func TestBuildKnowledgeVectorDeleteGroupsSeparatesBoundStores(t *testing.T) {
 	require.Equal(t, []string{"default-1"}, actual[""])
 	require.Equal(t, []string{"store-a-1", "store-a-2"}, actual["store-a"])
 	require.Equal(t, []string{"store-b-1"}, actual["store-b"])
+}
+
+func TestKnowledgeDeleteReportsWikiSourceLookupFailure(t *testing.T) {
+	f := newDocumentWriteFixture(t)
+	listErr := errors.New("wiki database unavailable")
+	f.kbs.values["kb"].IndexingStrategy.WikiEnabled = true
+	f.svc.wikiRepo = deleteWikiListFailureRepo{err: listErr}
+	require.NoError(t, f.db.Model(&types.Knowledge{}).Where("id = ?", "doc").Update("file_path", "local://7/docs/doc.md").Error)
+
+	err := f.svc.DeleteKnowledge(f.ctx, "doc")
+	require.ErrorIs(t, err, listErr)
+	row, err := f.repo.GetKnowledgeByID(f.ctx, 7, "doc")
+	require.NoError(t, err, "Wiki cleanup failure must remain visible to the delete task")
+	require.Equal(t, types.ParseStatusDeleting, row.ParseStatus)
+	require.Empty(t, f.files.deleted)
 }

@@ -43,6 +43,11 @@ func TestLocalGetFileURL_NoExternalURL(t *testing.T) {
 	assert.Equal(t, "local://1/abc/img.png", got)
 }
 
+func TestLocalDeleteFileIsIdempotentWhenFileIsAlreadyGone(t *testing.T) {
+	svc := NewLocalFileService(t.TempDir(), "")
+	require.NoError(t, svc.DeleteFile(context.Background(), "local://7/doc/source.md"))
+}
+
 // TestNormalizePathForBase_StripsStorageBackendScope verifies that paths
 // carrying the storage://<backend-id>/ scope wrapper (written by
 // backend-scoped chains, e.g. "storage://uuid/local://10000/doc/file.md")

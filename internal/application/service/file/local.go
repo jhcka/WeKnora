@@ -146,6 +146,9 @@ func (s *localFileService) DeleteFile(ctx context.Context, filePath string) erro
 
 	err = os.Remove(resolved)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
 		logger.Errorf(ctx, "Failed to delete file: %v", err)
 		return fmt.Errorf("failed to delete file: %w", err)
 	}
