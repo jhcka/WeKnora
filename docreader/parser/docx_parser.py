@@ -12,8 +12,6 @@ from multiprocessing import Manager
 from typing import Any, Dict, List, Optional, Tuple
 import zipfile
 
-from lxml import etree
-
 # patch from https://github.com/python-openxml/python-docx/issues/1105#issuecomment-1298075246
 from docx.opc.pkgreader import _SerializedRelationships, _SerializedRelationship
 from docx.opc.oxml import parse_xml
@@ -62,10 +60,7 @@ from PIL import Image
 from docreader.config import CONFIG
 from docreader.models.document import Document as DocumentModel
 from docreader.parser.base_parser import BaseParser
-from docreader.parser.office_content_guard import (
-    UnsupportedOfficeContentError,
-    ensure_supported_docx_body,
-)
+from docreader.parser.office_content_guard import ensure_supported_docx_body
 from docreader.parser.office_locator import office_source_blocks
 from docreader.utils import endecode
 
@@ -75,11 +70,10 @@ logger = logging.getLogger(__name__)
 def _guard_docx_body(content: bytes) -> None:
     try:
         ensure_supported_docx_body(content)
-    except UnsupportedOfficeContentError:
-        raise
-    except (zipfile.BadZipFile, etree.XMLSyntaxError, KeyError, ValueError, OSError):
-        # Malformed ZIP/XML keeps DocxParser's existing failure path (logging +
-        # empty DocumentModel), since python-docx rejects invalid packages/XML.
+    except zipfile.BadZipFile:
+        # Unopenable ZIP containers (e.g. non-ZIP bytes) keep DocxParser's
+        # existing failure path (logging + empty DocumentModel); all
+        # OfficeContentGuardError failures remain terminal.
         return
 
 

@@ -13,7 +13,7 @@ from docreader.models.document import Document
 from docreader.parser.docx2_parser import Docx2Parser
 from docreader.parser.docx_merge import fill_vertical_merged_cells_docx
 from docreader.parser.office_content_guard import (
-    UnsupportedOfficeContentError,
+    OfficeContentGuardError,
     ensure_supported_docx_body,
 )
 from docreader.parser.office_locator import office_source_blocks
@@ -179,7 +179,7 @@ class DocParser(Docx2Parser):
                 except Exception as e:
                     if has_cleanup_error(e):
                         raise
-                    if isinstance(e, UnsupportedOfficeContentError):
+                    if isinstance(e, OfficeContentGuardError):
                         raise
                     logger.warning(f"Failed to parse DOC with {handle.__name__} {e}")
 

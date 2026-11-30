@@ -14,7 +14,6 @@ import zipfile
 
 from docx import Document as WordDocument
 from docx.oxml import OxmlElement
-from lxml import etree
 
 from docreader.main import DocReaderServicer
 from docreader.models.document import Document
@@ -24,6 +23,8 @@ from docreader.parser.doc_parser import DocParser
 from docreader.parser.docx_parser import DocxParser
 from docreader.parser.markitdown_parser import MarkitdownParser
 from docreader.parser.office_content_guard import (
+    OfficeContentGuardError,
+    OfficeContentValidationError,
     UnsupportedOfficeContentError,
     ensure_supported_docx_body,
 )
@@ -393,9 +394,14 @@ class OfficeContentGuardUnitTests(unittest.TestCase):
             with self.subTest(label=label):
                 with self.assertRaises(UnsupportedOfficeContentError) as ctx:
                     ensure_supported_docx_body(payload)
+                self.assertIsInstance(ctx.exception, OfficeContentGuardError)
                 self.assertIsInstance(ctx.exception, ValueError)
                 self.assertIsInstance(ctx.exception, Exception)
-                self.assertEqual(UnsupportedOfficeContentError.__bases__, (ValueError,))
+                self.assertEqual(
+                    UnsupportedOfficeContentError.__bases__,
+                    (OfficeContentGuardError,),
+                )
+                self.assertEqual(OfficeContentGuardError.__bases__, (ValueError,))
 
     def test_malformed_zip_and_main_xml_are_never_treated_as_valid_anchor_free(self):
         with self.assertRaises(zipfile.BadZipFile):
@@ -407,7 +413,7 @@ class OfficeContentGuardUnitTests(unittest.TestCase):
 
         parts_missing = _docx_parts(normal)
         parts_missing.pop("word/document.xml")
-        with self.assertRaises(ValueError):
+        with self.assertRaises(OfficeContentValidationError):
             ensure_supported_docx_body(_pack_parts(parts_missing))
 
         bad_main_xml = (
@@ -416,7 +422,7 @@ class OfficeContentGuardUnitTests(unittest.TestCase):
             '<w:altChunk r:id="rId1"/><unclosed'
         ).encode("utf-8")
         bad_xml_docx = _make_docx_with_custom_main_xml(bad_main_xml)
-        with self.assertRaises(etree.XMLSyntaxError):
+        with self.assertRaises(OfficeContentValidationError):
             ensure_supported_docx_body(bad_xml_docx)
 
         service = DocReaderServicer()
@@ -434,6 +440,21 @@ class OfficeContentGuardUnitTests(unittest.TestCase):
                 )
                 self.assertTrue(reply.error)
                 self.assertEqual(reply.markdown_content, "")
+                frames = list(
+                    service.ReadStream(
+                        ReadRequest(
+                            file_name="bad.docx",
+                            file_type="docx",
+                            file_content=bad_xml_docx,
+                            config=ReadConfig(parser_engine=engine),
+                        ),
+                        None,
+                    )
+                )
+                self.assertEqual(len(frames), 1)
+                self.assertEqual(frames[0].WhichOneof("payload"), "meta")
+                self.assertTrue(frames[0].meta.error)
+                self.assertEqual(frames[0].meta.markdown_content, "")
         finally:
             service.close()
 
@@ -469,6 +490,10 @@ class OfficeGuardFallbackAndChainTests(unittest.TestCase):
             def parse_into_text(self, content: bytes) -> Document:
                 raise UnsupportedOfficeContentError("unsupported altChunk")
 
+        class FailValidation(BaseParser):
+            def parse_into_text(self, content: bytes) -> Document:
+                raise OfficeContentValidationError("ambiguous body")
+
         class FailRecoverable(BaseParser):
             def parse_into_text(self, content: bytes) -> Document:
                 raise RuntimeError("transient error")
@@ -484,6 +509,12 @@ class OfficeGuardFallbackAndChainTests(unittest.TestCase):
         ChainStop = FirstParser.create(FailUnsupported, NextParser)
         with self.assertRaises(UnsupportedOfficeContentError):
             ChainStop().parse_into_text(b"ignored")
+        self.assertFalse(NextParser.called)
+
+        NextParser.called = False
+        ChainStopValidation = FirstParser.create(FailValidation, NextParser)
+        with self.assertRaises(OfficeContentValidationError):
+            ChainStopValidation().parse_into_text(b"ignored")
         self.assertFalse(NextParser.called)
 
         NextParser.called = False
@@ -555,6 +586,145 @@ class OfficeGuardFallbackAndChainTests(unittest.TestCase):
             with self.assertRaises(ProcessCleanupError):
                 Parser().parse_file("cleanup.doc", "doc", legacy_ole)
         antiword.assert_not_called()
+
+    @staticmethod
+    def _make_duplicate_office_document_rel_variant(*, same_id: bool) -> bytes:
+        parts = _docx_parts(_FIXTURE_PATH.read_bytes())
+        rels = ET.fromstring(parts["_rels/.rels"])
+        main = next(
+            el for el in rels if el.get("Type", "").endswith("/officeDocument")
+        )
+        extra = ET.Element(main.tag, dict(main.attrib))
+        if not same_id:
+            extra.set("Id", "rIdShadowMain")
+        extra.set("Target", "word/alternate.xml")
+        rels.insert(0, extra)
+        parts["_rels/.rels"] = ET.tostring(
+            rels, encoding="utf-8", xml_declaration=True
+        )
+        parts["word/alternate.xml"] = parts["word/document.xml"]
+        ct = ET.fromstring(parts["[Content_Types].xml"])
+        orig_ct = next(
+            el for el in ct if el.get("PartName") == "/word/document.xml"
+        )
+        extra_ct = ET.Element(orig_ct.tag, dict(orig_ct.attrib))
+        extra_ct.set("PartName", "/word/alternate.xml")
+        ct.append(extra_ct)
+        parts["[Content_Types].xml"] = ET.tostring(
+            ct, encoding="utf-8", xml_declaration=True
+        )
+        return _pack_parts(parts)
+
+    def test_duplicate_office_document_relationship_variant_fails_closed_everywhere(self):
+        # F1 regression: duplicate officeDocument relationship (same Id or
+        # distinct Id) lets python-docx read the shadowed body with missing
+        # altChunk content; all public Read/Stream and fallback paths must
+        # reject body validation uncertainty as terminal.
+        for same_id in (True, False):
+            variant = self._make_duplicate_office_document_rel_variant(same_id=same_id)
+            with self.subTest(same_id=same_id):
+                if same_id:
+                    # Confirm python-docx reads the shadowed body when Id collides,
+                    # proving the exact F1 fallback bypass vector.
+                    pydocx_texts = [
+                        p.text for p in WordDocument(BytesIO(variant)).paragraphs
+                    ]
+                    self.assertEqual(pydocx_texts, [_MARKERS[0], _MARKERS[2]])
+
+                with self.assertRaises(OfficeContentValidationError) as guard_ctx:
+                    ensure_supported_docx_body(variant)
+                self.assertIsInstance(guard_ctx.exception, OfficeContentGuardError)
+                self.assertIsInstance(guard_ctx.exception, ValueError)
+
+                docx_parser = DocxParser(file_type="docx")
+                with (
+                    patch("docreader.parser.docx_parser.Docx.__call__") as docx_call,
+                    patch.object(
+                        docx_parser, "_parse_using_simple_method"
+                    ) as simple_call,
+                ):
+                    with self.assertRaises(OfficeContentValidationError):
+                        docx_parser.parse_into_text(variant)
+                docx_call.assert_not_called()
+                simple_call.assert_not_called()
+
+                with self.assertRaises(OfficeContentValidationError):
+                    docx_parser._parse_using_simple_method(variant)
+
+                with patch(
+                    "docreader.parser.docx_parser.DocxParser.parse_into_text"
+                ) as docx_fallback:
+                    with self.assertRaises(OfficeContentValidationError):
+                        Parser().parse_file("ambiguous.docx", "docx", variant)
+                docx_fallback.assert_not_called()
+
+                legacy_ole = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1legacy-doc-payload"
+                with (
+                    patch.object(
+                        DocParser, "_try_convert_doc_to_docx", return_value=variant
+                    ),
+                    patch.object(DocParser, "_parse_with_antiword") as antiword,
+                ):
+                    with self.assertRaises(OfficeContentValidationError):
+                        Parser().parse_file(
+                            "ambiguous.doc", "doc", legacy_ole, parser_engine=""
+                        )
+                antiword.assert_not_called()
+
+                with (
+                    patch.object(
+                        DocParser, "_try_convert_doc_to_docx", return_value=variant
+                    ),
+                    patch(
+                        "docreader.parser.markitdown_parser.fill_vertical_merged_cells_docx"
+                    ) as merge_fn,
+                ):
+                    with self.assertRaises(OfficeContentValidationError):
+                        Parser().parse_file(
+                            "ambiguous.doc",
+                            "doc",
+                            legacy_ole,
+                            parser_engine="markitdown",
+                        )
+                merge_fn.assert_not_called()
+
+                service = DocReaderServicer()
+                self.addCleanup(reset_shutdown_state)
+                try:
+                    for engine in ("", "markitdown"):
+                        reply = service.Read(
+                            ReadRequest(
+                                file_name="ambiguous.docx",
+                                file_type="docx",
+                                file_content=variant,
+                                config=ReadConfig(parser_engine=engine),
+                            ),
+                            None,
+                        )
+                        self.assertTrue(reply.error)
+                        self.assertEqual(reply.markdown_content, "")
+                        self.assertEqual(len(reply.source_blocks), 0)
+                        self.assertEqual(len(reply.image_refs), 0)
+
+                        frames = list(
+                            service.ReadStream(
+                                ReadRequest(
+                                    file_name="ambiguous.docx",
+                                    file_type="docx",
+                                    file_content=variant,
+                                    config=ReadConfig(parser_engine=engine),
+                                ),
+                                None,
+                            )
+                        )
+                        self.assertEqual(len(frames), 1)
+                        self.assertEqual(frames[0].WhichOneof("payload"), "meta")
+                        self.assertTrue(frames[0].meta.error)
+                        self.assertEqual(frames[0].meta.markdown_content, "")
+                        self.assertEqual(frames[0].meta.image_count, 0)
+                        self.assertEqual(len(frames[0].meta.source_blocks), 0)
+                finally:
+                    service.close()
 
 
 if __name__ == "__main__":
