@@ -411,7 +411,7 @@ watch(
   margin: 2px 0 0;
   color: var(--td-text-color-secondary);
   font-family: var(--font-family-monospace);
-  font-size: 11px;
+  font-size: var(--app-text-xs);
 }
 
 .reference-source__kb {

@@ -719,7 +719,7 @@ watch(visible, (open) => {
     flex: 0 0 auto;
     color: var(--td-text-color-secondary);
     font-family: var(--font-family-monospace);
-    font-size: 11px;
+    font-size: var(--app-text-xs);
   }
 
 .reference-item__title {
