@@ -6,7 +6,7 @@ import (
 )
 
 var (
-	wikiIdentifierSuffix   = regexp.MustCompile(`\b([[:alnum:]]+(?:[-_.][[:alnum:]]+)+)([ \t]+(?i:rev(?:ision)?)[.]?[ \t]*[0-9]+(?:[.][0-9]+)*|[ \t]+[a-z]{1,3}[ \t]*[。；，、！？）])`)
+	wikiIdentifierSuffix   = regexp.MustCompile(`\b([[:alnum:]]+(?:[-_.][[:alnum:]]+)+)(?:[ \t]+(?i:rev(?:ision)?)[.]?[ \t]*([0-9]+(?:[.][0-9]+)*)|[ \t]+([a-z]{1,3})[ \t]*([。；，、！？）]))`)
 	wikiShortChineseSuffix = regexp.MustCompile(`\p{Han}([a-z]{1,3})[。；，、！？）]`)
 	wikiASCIIWord          = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_]*`)
 )
@@ -31,10 +31,11 @@ func cleanWikiSourceSuffixes(content, source string) string {
 		}
 		return false
 	}
-	source = strings.Join(strings.Fields(source), " ")
 	sourceRevisions := make(map[string]bool)
-	for _, match := range wikiIdentifierSuffix.FindAllString(source, -1) {
-		sourceRevisions[strings.ToLower(match)] = true
+	for _, match := range wikiIdentifierSuffix.FindAllStringSubmatch(source, -1) {
+		if match[2] != "" {
+			sourceRevisions[strings.ToLower(match[1])+"\x00"+match[2]] = true
+		}
 	}
 	sourceWords := make(map[string]bool)
 	for _, token := range wikiASCIIWord.FindAllString(strings.ToLower(source), -1) {
@@ -54,19 +55,14 @@ func cleanWikiSourceSuffixes(content, source string) string {
 		if !strings.ContainsAny(identifier, "0123456789") {
 			continue
 		}
-		suffix := content[match[4]:match[5]]
-		word := wikiASCIIWord.FindString(suffix)
-		if strings.HasPrefix(strings.ToLower(word), "rev") && len(word) >= 3 {
-			phrase := strings.ToLower(strings.Join(strings.Fields(identifier+suffix), " "))
-			if !sourceRevisions[phrase] {
-				remove(match[4], match[5])
+		if match[4] >= 0 {
+			revision := content[match[4]:match[5]]
+			key := strings.ToLower(identifier) + "\x00" + revision
+			if !sourceRevisions[key] {
+				remove(match[3], match[1])
 			}
-		} else if !sourceWords[word] {
-			// The expression consumes punctuation. Retain it in the prose.
-			punctuation := strings.LastIndexAny(suffix, "。；，、！？）")
-			if punctuation >= 0 {
-				remove(match[4], match[4]+punctuation)
-			}
+		} else if !sourceWords[content[match[6]:match[7]]] {
+			remove(match[3], match[8]) // Retain the punctuation.
 		}
 	}
 	cleaned.WriteString(content[last:])
