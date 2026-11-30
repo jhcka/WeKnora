@@ -63,6 +63,7 @@
 
 <script setup lang="ts">
 import { sourceImageDigest } from '@/utils/sourceImage'
+import { getKnowledgeIdentityLabel } from '@/utils/knowledgeIdentity'
 import { buildProtectedFileRequest, resolveProtectedFileAccess } from '@/utils/protectedFileAccess'
 import { computed, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -126,7 +127,7 @@ let shownKnowledgeId = ''
 
 const displayName = computed(() => meta.fileName || props.target.fileName || props.target.title || '')
 const displayTitle = computed(() => props.target.title || meta.title || displayName.value)
-const identitySuffix = computed(() => props.target.knowledgeId.slice(-8))
+const identitySuffix = computed(() => getKnowledgeIdentityLabel(props.target.knowledgeId))
 // The preview endpoint streams manual metadata.content as Markdown, even
 // though these entries have file_type="manual" and no physical file path.
 const isManual = computed(() => meta.knowledgeSource === 'manual' ||

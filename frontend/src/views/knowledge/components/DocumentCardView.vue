@@ -9,6 +9,7 @@ import DocumentActionMenu from './DocumentActionMenu.vue';
 import FolderPickerMenu, { type FolderOption } from './FolderPickerMenu.vue';
 import KnowledgeProcessingTimeline from '@/components/knowledge-processing-timeline.vue';
 import { shownStall } from '@/utils/knowledgeProcessingStall';
+import { getKnowledgeIdentityLabel } from '@/utils/knowledgeIdentity';
 import type { FolderEntry } from '../folderTree';
 
 interface KnowledgeCard {
@@ -382,6 +383,9 @@ const handleAction = (action: 'download' | 'edit' | 'view-trace' | 'reparse' | '
           </div>
           <button type="button" class="card-content-title" :title="item.file_name"
             @click.stop="onCardClick(item)">{{ item.file_name }}</button>
+          <span v-if="getKnowledgeIdentityLabel(item.id)" class="card-identity-label" :title="item.id">
+            #{{ getKnowledgeIdentityLabel(item.id) }}
+          </span>
           <div v-if="(canEdit || canDownload) && batchMode" class="card-nav-check" @click.stop>
             <t-checkbox
               class="card-select-checkbox"
@@ -559,6 +563,9 @@ const handleAction = (action: 'download' | 'edit' | 'view-trace' | 'reparse' | '
             @keydown.enter.stop="handleAction('view-trace', item)"
             @keydown.space.prevent.stop="handleAction('view-trace', item)"
           >{{ $t('knowledgeBase.parsingFailed') }}</span>
+          <span v-if="item.error_message" class="card-analyze-error-message" :title="item.error_message">
+            {{ item.error_message }}
+          </span>
           <button
             type="button"
             class="card-analyze-trace-btn"
@@ -832,6 +839,13 @@ const handleAction = (action: 'download' | 'edit' | 'view-trace' | 'reparse' | '
     text-align: left;
     cursor: pointer;
   }
+  .card-identity-label {
+    flex: 0 0 auto;
+    padding-top: 2px;
+    color: var(--td-text-color-placeholder);
+    font-size: var(--app-text-xs);
+    font-variant-numeric: tabular-nums;
+  }
   .more-wrap {
     flex-shrink: 0;
     display: flex;
@@ -988,6 +1002,13 @@ const handleAction = (action: 'download' | 'edit' | 'view-trace' | 'reparse' | '
   &:hover { background: var(--td-bg-color-component-hover); }
 }
 .card-analyze.failure { color: var(--td-error-color); }
+.card-analyze-error-message {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .card-analyze.stalled { color: var(--td-warning-color); }
 .card-analyze.queued { color: var(--td-text-color-secondary); }
 .card-draft { color: var(--td-warning-color); }

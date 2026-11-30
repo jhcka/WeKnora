@@ -7,6 +7,7 @@ import DocumentFileIcon from './DocumentFileIcon.vue';
 import DocumentActionMenu from './DocumentActionMenu.vue';
 import FolderPickerMenu, { type FolderOption } from './FolderPickerMenu.vue';
 import { shownStall } from '@/utils/knowledgeProcessingStall';
+import { getKnowledgeIdentityLabel } from '@/utils/knowledgeIdentity';
 import type { FolderEntry } from '../folderTree';
 
 interface Tag {
@@ -25,6 +26,7 @@ interface KnowledgeItem {
   type?: string;
   tags?: Tag[];
   parse_status?: string;
+  error_message?: string;
   summary_status?: string;
   updated_at?: string;
   source?: string;
@@ -333,6 +335,9 @@ const handleAction = (action: 'download' | 'edit' | 'reparse' | 'cancel-parse' |
             <div class="row-title-line">
               <button type="button" class="row-file-name" :title="item.description ? `${item.file_name}\n${item.description}` : item.file_name"
                 @click.stop="emit('open', item)">{{ item.file_name }}</button>
+              <span v-if="getKnowledgeIdentityLabel(item.id)" class="row-identity-label" :title="item.id">
+                #{{ getKnowledgeIdentityLabel(item.id) }}
+              </span>
             </div>
             <span class="row-file-meta">
               <span class="row-source"><t-icon :name="getSourceInfo(item).icon" />{{ getSourceInfo(item).label }}</span>
@@ -343,6 +348,8 @@ const handleAction = (action: 'download' | 'edit' | 'reparse' | 'cancel-parse' |
               <span class="meta-sep" aria-hidden="true">·</span>
               <span :title="t('knowledgeBase.columnUpdatedAt')">{{ formatTime(item.updated_at) }}</span>
             </span>
+            <span v-if="item.parse_status === 'failed' && item.error_message" class="row-error-message"
+              :title="item.error_message">{{ item.error_message }}</span>
             <button v-if="showFolderPath && item.folder_path" type="button" class="row-file-folder"
               :title="item.folder_path" @click.stop="emit('open-folder', item.folder_path)">
               <t-icon name="folder" />
@@ -760,6 +767,19 @@ const handleAction = (action: 'download' | 'edit' | 'reparse' | 'cancel-parse' |
   font-family: inherit;
   cursor: pointer;
   color: var(--td-text-color-primary);
+}
+.row-identity-label {
+  flex: 0 0 auto;
+  margin-left: 6px;
+  color: var(--td-text-color-placeholder);
+  font-size: var(--app-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.row-error-message {
+  color: var(--td-error-color);
+  font-size: var(--app-text-xs);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
 }
 
 .row-file-meta {

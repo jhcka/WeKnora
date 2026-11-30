@@ -1,5 +1,6 @@
 import { documentSourceUrl } from './documentSourceUrl'
 import type { SourceLocator } from './sourceLocator'
+import { getKnowledgeIdentityLabel } from './knowledgeIdentity'
 
 export type ReferenceItemKind = 'web' | 'document' | 'tool'
 
@@ -191,7 +192,7 @@ function buildDocumentItem(item: KnowledgeReferenceLike, index: number): Referen
     chunkIds: item.chunk_ids,
     sourceChunkId: item.source_chunk_id,
     knowledgeId: item.knowledge_id,
-    identityLabel: item.knowledge_id ? item.knowledge_id.slice(-8) : undefined,
+    identityLabel: getKnowledgeIdentityLabel(item.knowledge_id) || undefined,
     knowledgeBaseId: item.knowledge_base_id,
     ...(sourceUrl ? { sourceUrl } : {}),
     snippet: truncateText(item.content || '', 220) || undefined,

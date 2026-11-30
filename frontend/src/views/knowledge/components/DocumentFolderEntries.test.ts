@@ -11,6 +11,7 @@ import enUS from '../../../i18n/locales/en-US'
 import * as files from '../../../utils/files.ts'
 import * as referenceSources from '../../../utils/referenceSources.ts'
 import * as processingStall from '../../../utils/knowledgeProcessingStall.ts'
+import * as knowledgeIdentity from '../../../utils/knowledgeIdentity.ts'
 
 /**
  * The document list and card grid are rendered for real here: the SFC is
@@ -75,6 +76,7 @@ function loadView(file: URL, extraDependencies: Record<string, unknown> = {}): a
     '@/utils/files': files,
     '@/utils/referenceSources': referenceSources,
     '@/utils/knowledgeProcessingStall': processingStall,
+    '@/utils/knowledgeIdentity': knowledgeIdentity,
     './KnowledgeTagPopover.vue': noopComponent,
     './DocumentFileIcon.vue': noopComponent,
     './DocumentActionMenu.vue': noopComponent,
@@ -276,6 +278,33 @@ test('the card grid renders one folder tile above the document cards', () => {
     assert.deepEqual(opened, [folder.path])
   } finally {
     view.unmount()
+  }
+})
+
+test('same-named versions and cleanup failures are visible in list and card views', () => {
+  const versions = [
+    { id: 'version-a-1234abcd', file_name: 'Policy.docx', parse_status: 'failed', error_message: 'Wiki cleanup failed' },
+    { id: 'version-b-9876fedc', file_name: 'Policy.docx', parse_status: 'failed', error_message: 'Disk is full' },
+  ]
+  const list = mountList({ items: versions, subFolders: [] })
+  const cards = mountCards({ items: versions, subFolders: [] })
+  try {
+    const rows = allElements(list.root).filter((element) => classesOf(element).includes('doc-list-row'))
+    assert.equal(rows.length, 2)
+    assert.match(textOf(rows[0]!), /1234abcd/)
+    assert.match(textOf(rows[0]!), /Wiki cleanup failed/)
+    assert.match(textOf(rows[1]!), /9876fedc/)
+    assert.match(textOf(rows[1]!), /Disk is full/)
+
+    const documentCards = allElements(cards.root).filter((element) => classesOf(element).includes('knowledge-card'))
+    assert.equal(documentCards.length, 2)
+    assert.match(textOf(documentCards[0]!), /1234abcd/)
+    assert.match(textOf(documentCards[0]!), /Wiki cleanup failed/)
+    assert.match(textOf(documentCards[1]!), /9876fedc/)
+    assert.match(textOf(documentCards[1]!), /Disk is full/)
+  } finally {
+    list.unmount()
+    cards.unmount()
   }
 })
 
