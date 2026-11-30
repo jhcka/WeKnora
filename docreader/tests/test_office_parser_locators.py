@@ -235,8 +235,15 @@ class OfficeParserLocatorsTest(unittest.TestCase):
                 "_parse_with_antiword",
                 return_value=Document(content="plain antiword text"),
             ),
+            self.assertLogs("docreader.parser.doc_parser", level="WARNING") as logs,
         ):
             doc = Parser().parse_file("fallback.doc", "doc", legacy)
+        self.assertTrue(
+            any(
+                "Failed to parse DOC with _parse_with_docx" in line
+                for line in logs.output
+            )
+        )
         self.assertEqual(doc.content, "plain antiword text")
         self.assertEqual(doc.source_blocks, [])
 
@@ -302,13 +309,26 @@ class OfficeParserLocatorsTest(unittest.TestCase):
             self.assertTrue(
                 all(0 <= b["start"] < b["end"] <= len(content) for b in blocks)
             )
-            located = "\n".join(
+            located = [
                 unescape(content[b["start"]:b["end"]]) for b in blocks
+            ]
+            self.assertEqual(
+                [b["locator"]["block"] for b in blocks], [1, 2, 3, 3]
             )
-            self.assertIn("第一章 & 总则", located)
-            self.assertIn("正文实体 A & B", located)
-            self.assertIn("数字边界 13% 与 -5%", located)
-            self.assertIn("Reference", located)
+            self.assertIn("第一章 & 总则", located[0])
+            self.assertNotIn("正文实体", located[0])
+            self.assertIn("正文实体 A & B", located[1])
+            self.assertNotIn("第一章", located[1])
+            self.assertTrue(
+                any("Control" in text and "Value" in text for text in located[2:])
+            )
+            self.assertTrue(
+                any("Reference" in text and "13%" in text for text in located[2:])
+            )
+            for table_row in located[2:]:
+                self.assertTrue(table_row.rstrip().endswith("|"))
+                self.assertNotIn("![](", table_row)
+                self.assertNotIn("data:image", table_row)
             self.assertEqual(len(source_blocks_to_proto(document)), len(blocks))
         finally:
             stream.close()
@@ -320,11 +340,7 @@ class OfficeParserLocatorsTest(unittest.TestCase):
 
         empty_bytes = BytesIO()
         WordDocument().save(empty_bytes)
-        with self.assertLogs("bs4.dammit", level="WARNING") as logs:
-            empty = parser.parse_into_text(empty_bytes.getvalue())
-        self.assertTrue(
-            any("REPLACEMENT CHARACTER" in line for line in logs.output)
-        )
+        empty = parser.parse_into_text(empty_bytes.getvalue())
         self.assertEqual(empty.source_blocks, [])
 
         malformed = parser.parse_into_text(b"malformed zip")

@@ -489,15 +489,15 @@ def align_units(markdown: str, units: Sequence[Mapping[str, Any]]) -> List[Dict[
 
         start = _line_lead_start(markdown, starts[at], floor)
         end = ends[end_norm - 1]
-        if end_norm == len(norm_text):
-            end = len(markdown)
-        else:
-            next_start = starts[end_norm]
-            lead = next_start
-            while lead > 0 and markdown[lead - 1] != "\n":
-                lead -= 1
-            if lead >= end:
-                end = lead
+        line_end = markdown.find("\n", end)
+        if line_end < 0:
+            line_end = len(markdown)
+        next_start = starts[end_norm] if end_norm < len(norm_text) else None
+        if next_start is None or next_start >= line_end:
+            # Retain trailing Markdown syntax for this source line (table
+            # delimiters, emphasis markers, and similar markup) without
+            # crossing an unlocated image or paragraph on a later line.
+            end = line_end
 
         if end > start:
             locator = dict(unit["locator"])

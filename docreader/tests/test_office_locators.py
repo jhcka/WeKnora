@@ -229,6 +229,45 @@ class PptxUnitsTest(unittest.TestCase):
 
 
 class AlignUnitsTest(unittest.TestCase):
+    def test_source_ranges_exclude_unmatched_image_paragraphs(self):
+        image = "![](images/picture.png)"
+        examples = (
+            (
+                "| Reference | 13% |\n\n" + image,
+                [
+                    {
+                        "text": "Reference 13%",
+                        "locator": {"type": "docx", "block": 3},
+                    }
+                ],
+            ),
+            (
+                "| Reference | 13% |\n\n"
+                + image
+                + "\n\n| Later | 8 |",
+                [
+                    {
+                        "text": "Reference 13%",
+                        "locator": {"type": "docx", "block": 3},
+                    },
+                    {"text": "Later 8", "locator": {"type": "docx", "block": 5}},
+                ],
+            ),
+        )
+
+        for markdown, units in examples:
+            with self.subTest(markdown=markdown):
+                blocks = office_locator.align_units(markdown, units)
+                self.assertEqual(len(blocks), len(units))
+                for block, unit in zip(blocks, units):
+                    located = markdown[block["start"]:block["end"]]
+                    self.assertEqual(
+                        block["locator"]["block"], unit["locator"]["block"]
+                    )
+                    self.assertNotIn(image, located)
+                first = markdown[blocks[0]["start"]:blocks[0]["end"]]
+                self.assertTrue(first.endswith("|"))
+
     def test_aligns_markdown_entities_comments_and_table_ranges(self):
         md = (
             "<!-- Slide number: 1 -->\n"
