@@ -1,6 +1,7 @@
 import io
 import logging
 import time
+import zipfile
 
 from markitdown import MarkItDown
 
@@ -12,6 +13,7 @@ from docreader.parser.concurrency import parser_worker_limit
 from docreader.parser.csv_converter import EscapedCSVConverter
 from docreader.parser.docx_merge import fill_vertical_merged_cells_docx
 from docreader.parser.markdown_parser import MarkdownParser
+from docreader.parser.office_content_guard import ensure_supported_docx_body
 from docreader.parser.office_locator import office_source_blocks
 from docreader.parser.ppt_convert import normalize_ppt_bytes
 from docreader.parser.pptx_converter import EscapedPptxConverter
@@ -76,6 +78,11 @@ class StdMarkitdownParser(BaseParser):
             pptx_bytes = content
             ft = "pptx"
         elif ft == "docx":
+            try:
+                ensure_supported_docx_body(content)
+            except zipfile.BadZipFile:
+                if zipfile.is_zipfile(io.BytesIO(content)):
+                    raise
             content = fill_vertical_merged_cells_docx(content)
             office_bytes = content
             office_type = "docx"
@@ -89,6 +96,7 @@ class StdMarkitdownParser(BaseParser):
                 content = converter._try_convert_doc_to_docx(temp_file_path)
             if not content:
                 raise RuntimeError("Failed to convert DOC to DOCX for MarkItDown")
+            ensure_supported_docx_body(content)
             content = fill_vertical_merged_cells_docx(content)
             office_bytes = content
             office_type = "docx"

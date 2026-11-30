@@ -11,6 +11,7 @@ from typing import Callable, Dict, List, Tuple, Type
 
 from docreader.models.document import Document
 from docreader.parser.base_parser import BaseParser
+from docreader.parser.office_content_guard import UnsupportedOfficeContentError
 from docreader.utils import endecode
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,8 @@ class FirstParser(BaseParser):
             logger.info(f"FirstParser: using parser {p.__class__.__name__}")
             try:
                 document = p.parse_into_text(content)
+            except UnsupportedOfficeContentError:
+                raise
             except Exception:
                 logger.exception(
                     "FirstParser: parser %s raised exception; trying next parser",

@@ -10,6 +10,9 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from multiprocessing import Manager
 from typing import Any, Dict, List, Optional, Tuple
+import zipfile
+
+from lxml import etree
 
 # patch from https://github.com/python-openxml/python-docx/issues/1105#issuecomment-1298075246
 from docx.opc.pkgreader import _SerializedRelationships, _SerializedRelationship
@@ -59,10 +62,25 @@ from PIL import Image
 from docreader.config import CONFIG
 from docreader.models.document import Document as DocumentModel
 from docreader.parser.base_parser import BaseParser
+from docreader.parser.office_content_guard import (
+    UnsupportedOfficeContentError,
+    ensure_supported_docx_body,
+)
 from docreader.parser.office_locator import office_source_blocks
 from docreader.utils import endecode
 
 logger = logging.getLogger(__name__)
+
+
+def _guard_docx_body(content: bytes) -> None:
+    try:
+        ensure_supported_docx_body(content)
+    except UnsupportedOfficeContentError:
+        raise
+    except (zipfile.BadZipFile, etree.XMLSyntaxError, KeyError, ValueError, OSError):
+        # Malformed ZIP/XML keeps DocxParser's existing failure path (logging +
+        # empty DocumentModel), since python-docx rejects invalid packages/XML.
+        return
 
 
 def _attach_docx_source_blocks(
@@ -263,6 +281,7 @@ class DocxParser(BaseParser):
         """Parse DOCX document, extract text content and image Markdown links"""
         logger.info(f"Parsing DOCX document, content size: {len(content)} bytes")
         logger.info(f"Max pages limit set to: {self.max_pages}")
+        _guard_docx_body(content)
 
         start_time = time.time()
         # Use concurrent processing to handle the document
@@ -381,6 +400,7 @@ class DocxParser(BaseParser):
             Parsed text
         """
         logger.info("Attempting to parse document using simplified method")
+        _guard_docx_body(content)
         start_time = time.time()
         try:
             doc = Document(BytesIO(content))

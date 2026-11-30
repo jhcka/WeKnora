@@ -12,6 +12,10 @@ from docreader.config import CONFIG
 from docreader.models.document import Document
 from docreader.parser.docx2_parser import Docx2Parser
 from docreader.parser.docx_merge import fill_vertical_merged_cells_docx
+from docreader.parser.office_content_guard import (
+    UnsupportedOfficeContentError,
+    ensure_supported_docx_body,
+)
 from docreader.parser.office_locator import office_source_blocks
 from docreader.utils.process_group import (
     ProcessCleanupError,
@@ -175,6 +179,8 @@ class DocParser(Docx2Parser):
                 except Exception as e:
                     if has_cleanup_error(e):
                         raise
+                    if isinstance(e, UnsupportedOfficeContentError):
+                        raise
                     logger.warning(f"Failed to parse DOC with {handle.__name__} {e}")
 
             return Document(content="")
@@ -186,6 +192,7 @@ class DocParser(Docx2Parser):
         if not docx_content:
             raise RuntimeError("Failed to convert DOC to DOCX")
 
+        ensure_supported_docx_body(docx_content)
         # The child parsers retain the DOC type, so their DOCX-only merge
         # preprocessing does not run for these converted bytes.
         docx_content = fill_vertical_merged_cells_docx(docx_content)
