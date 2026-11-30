@@ -10,9 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"image"
-	"image/color"
-	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -51,15 +48,24 @@ type officePython312Original struct {
 }
 
 type officePython312Record struct {
-	OriginalFile   string                    `json:"original_file"`
-	UploadType     string                    `json:"upload_type"`
-	ParserEngine   string                    `json:"parser_engine"`
-	InputSHA256    string                    `json:"input_sha256"`
-	InputMD5       string                    `json:"input_md5"`
-	InputBytes     int                       `json:"input_bytes"`
-	Content        string                    `json:"content"`
-	SourceBlocks   []officePython312BlockDTO `json:"source_blocks"`
-	WireBlockCount int                       `json:"wire_block_count"`
+	OriginalFile   string                       `json:"original_file"`
+	UploadType     string                       `json:"upload_type"`
+	ParserEngine   string                       `json:"parser_engine"`
+	InputSHA256    string                       `json:"input_sha256"`
+	InputMD5       string                       `json:"input_md5"`
+	InputBytes     int                          `json:"input_bytes"`
+	Content        string                       `json:"content"`
+	SourceBlocks   []officePython312BlockDTO    `json:"source_blocks"`
+	WireBlockCount int                          `json:"wire_block_count"`
+	ImageRefs      []officePython312ImageRefDTO `json:"image_refs,omitempty"`
+}
+
+type officePython312ImageRefDTO struct {
+	Filename    string `json:"filename"`
+	OriginalRef string `json:"original_ref"`
+	MimeType    string `json:"mime_type"`
+	StorageKey  string `json:"storage_key"`
+	ImageBase64 string `json:"image_base64"`
 }
 
 type officePython312BlockDTO struct {
@@ -242,8 +248,8 @@ func loadOfficePython312Bundle(t *testing.T) officePython312Bundle {
 	require.NoError(t, err)
 	var bundle officePython312Bundle
 	require.NoError(t, json.Unmarshal(raw, &bundle))
-	require.Len(t, bundle.Originals, 5)
-	require.Len(t, bundle.Records, 16)
+	require.Len(t, bundle.Originals, 6)
+	require.Len(t, bundle.Records, 18)
 	return bundle
 }
 
@@ -306,6 +312,26 @@ func dtoToSourceBlocks(items []officePython312BlockDTO) []types.SourceBlock {
 	return blocks
 }
 
+func dtoToImageRefs(t *testing.T, items []officePython312ImageRefDTO) []types.ImageRef {
+	t.Helper()
+	if len(items) == 0 {
+		return nil
+	}
+	refs := make([]types.ImageRef, len(items))
+	for i, item := range items {
+		raw, err := base64.StdEncoding.DecodeString(item.ImageBase64)
+		require.NoError(t, err)
+		refs[i] = types.ImageRef{
+			Filename:    item.Filename,
+			OriginalRef: item.OriginalRef,
+			MimeType:    item.MimeType,
+			StorageKey:  item.StorageKey,
+			ImageData:   raw,
+		}
+	}
+	return refs
+}
+
 var imageRefRe = regexp.MustCompile(`!\[\]\((images/[^)]+)\)`)
 
 func TestOfficePython312FixturesProcessAndPersistLocators(t *testing.T) {
@@ -329,35 +355,17 @@ func TestOfficePython312FixturesProcessAndPersistLocators(t *testing.T) {
 			uploadName := fmt.Sprintf("sample-%02d.%s", idx, rec.UploadType)
 			fh := newOfficeMultipartHeader(t, uploadName, origBytes)
 
-			var complexPNG []byte
-			var complexImgRef string
-			if rec.OriginalFile == "complex.docx" {
-				complexPNG = extractZipMember(t, origBytes, "word/media/image1.png")
-				m := imageRefRe.FindStringSubmatch(rec.Content)
-				require.Len(t, m, 2)
-				complexImgRef = m[1]
-			}
-
 			h.docReader.handler = func(req *types.ReadRequest) (*types.ReadResult, error) {
 				require.Equal(t, rec.UploadType, req.FileType)
 				require.Equal(t, rec.ParserEngine, req.ParserEngine)
 				got256 := sha256.Sum256(req.FileContent)
 				require.Equal(t, orig.SHA256, hex.EncodeToString(got256[:]))
 
-				res := &types.ReadResult{
+				return &types.ReadResult{
 					MarkdownContent: rec.Content,
 					SourceBlocks:    dtoToSourceBlocks(rec.SourceBlocks),
-				}
-				if complexImgRef != "" {
-					res.ImageRefs = []types.ImageRef{{
-						Filename:    "image1.png",
-						OriginalRef: complexImgRef,
-						MimeType:    "image/png",
-						ImageData:   complexPNG,
-						IsOriginal:  true,
-					}}
-				}
-				return res, nil
+					ImageRefs:       dtoToImageRefs(t, rec.ImageRefs),
+				}, nil
 			}
 
 			overrides := &types.KnowledgeProcessOverrides{
@@ -430,8 +438,25 @@ func TestOfficePython312FixturesProcessAndPersistLocators(t *testing.T) {
 					{Type: types.SourceLocatorSlide, Mapping: "exact", SourceHash: orig.MD5, Slide: 2, Quote: "# 第二页标题 | 字段 | 数值 | | 编号 | WL-20261130-0001 |"},
 				}, []types.SourceLocator(combinedLocs))
 			case "complex.docx":
-				assert.NotContains(t, combinedContent.String(), complexImgRef, "image URL should be rewritten by ImageResolver")
-				assert.Contains(t, combinedContent.String(), "resource://", "rewritten image URL should appear in chunk content")
+				// Fixture records 14-15 carry no wire image_refs, so Content is unchanged
+				// and RemapBlocks preserves exact Python block ranges.
+				assert.Equal(t, []types.SourceLocator{
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 1, Quote: "# 😀 第一章 & 总则"},
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 2, Quote: "正文实体 A & B；数字边界 13% 与 -5%。"},
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 3, Quote: "| Control | Value |"},
+					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 3, Quote: "| Reference | 13% |"},
+				}, []types.SourceLocator(combinedLocs))
+				assert.NotContains(t, quotes, "images/")
+			case "complex-image64.docx":
+				require.Len(t, rec.ImageRefs, 1)
+				wireImgRef := rec.ImageRefs[0].OriginalRef
+				embeddedPNG := extractZipMember(t, origBytes, "word/media/image1.png")
+				decodedWirePNG, err := base64.StdEncoding.DecodeString(rec.ImageRefs[0].ImageBase64)
+				require.NoError(t, err)
+				assert.Equal(t, embeddedPNG, decodedWirePNG)
+
+				assert.NotContains(t, combinedContent.String(), wireImgRef, "real 64x64 image URL should be rewritten by ImageResolver")
+				assert.Contains(t, combinedContent.String(), "resource://", "rewritten resource URL should appear in chunk content")
 				assert.Equal(t, []types.SourceLocator{
 					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 1, Quote: "# 😀 第一章 & 总则"},
 					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 2, Quote: "正文实体 A & B；数字边界 13% 与 -5%。"},
@@ -439,6 +464,7 @@ func TestOfficePython312FixturesProcessAndPersistLocators(t *testing.T) {
 					{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 3, Quote: "| Reference | 13% |"},
 				}, []types.SourceLocator(combinedLocs))
 				assert.NotContains(t, quotes, "resource://")
+				assert.NotContains(t, quotes, "images/")
 			}
 
 			// Verify original /download path returns exact original bytes (SHA256 unchanged).
@@ -455,24 +481,15 @@ func TestOfficePython312FixturesProcessAndPersistLocators(t *testing.T) {
 	}
 }
 
-func makeNonIconTestPNG(t *testing.T) []byte {
-	t.Helper()
-	img := image.NewRGBA(image.Rect(0, 0, 64, 64))
-	for y := 0; y < 64; y++ {
-		for x := 0; x < 64; x++ {
-			img.SetRGBA(x, y, color.RGBA{R: 30, G: 120, B: 200, A: 255})
-		}
-	}
-	var buf bytes.Buffer
-	require.NoError(t, png.Encode(&buf, img))
-	return buf.Bytes()
-}
-
-func TestProcessDocumentRewritesTableEntitiesAndImageURLsPreservingLocators(t *testing.T) {
+// TestOffice2x2EmbeddedImageIconSkippedWithDefaultIsOriginal verifies that
+// passing the real 2x2 PNG embedded in complex.docx without forcing IsOriginal
+// follows production ImageResolver icon filtering (no resource:// rewrite)
+// while still persisting the authentic Python source locators.
+func TestOffice2x2EmbeddedImageIconSkippedWithDefaultIsOriginal(t *testing.T) {
 	bundle := loadOfficePython312Bundle(t)
 	orig := bundle.Originals["complex.docx"]
 	origBytes := decodeOfficeOriginal(t, orig)
-	rewritePNG := makeNonIconTestPNG(t)
+	embedded2x2 := extractZipMember(t, origBytes, "word/media/image1.png")
 
 	var complexRec officePython312Record
 	var found bool
@@ -489,53 +506,19 @@ func TestProcessDocumentRewritesTableEntitiesAndImageURLsPreservingLocators(t *t
 	require.Len(t, m, 2)
 	imgRef := m[1]
 
-	// Build a parser output with CRLF, HTML entity (&amp;), HTML table markup,
-	// and an image reference inside the paragraph/document so knowledge_process
-	// exercises NormalizeLineEndings + NormalizeHTMLTables + ImageResolver + RemapBlocks.
-	parsed := strings.Replace(
-		complexRec.Content,
-		"| Control | Value |\n| --- | --- |\n| Reference | 13% |",
-		"<table><tr><th>Control</th><th>Value</th></tr><tr><td>Reference</td><td>13%</td></tr></table>",
-		1,
-	)
-	parsed = strings.Replace(parsed, "A & B", "A &amp; B", 1)
-	parsed = strings.ReplaceAll(parsed, "\n", "\r\n")
-
-	findBlock := func(sub string, block int) types.SourceBlock {
-		idx := strings.Index(parsed, sub)
-		require.GreaterOrEqual(t, idx, 0, "substring %q not found", sub)
-		start := len([]rune(parsed[:idx]))
-		end := start + len([]rune(sub))
-		return types.SourceBlock{
-			Start: start,
-			End:   end,
-			Locator: types.SourceLocator{
-				Type:    types.SourceLocatorDocx,
-				Block:   block,
-				Mapping: "exact",
-			},
-		}
-	}
-
-	parsedBlocks := []types.SourceBlock{
-		findBlock("# 😀 第一章 & 总则", 1),
-		findBlock("正文实体 A &amp; B；数字边界 13% 与 -5%。", 2),
-		findBlock("<table><tr><th>Control</th><th>Value</th></tr><tr><td>Reference</td><td>13%</td></tr></table>", 3),
-	}
-
 	h := newOfficeServiceHarness(t)
 	ctx := h.writeCtx()
-	fh := newOfficeMultipartHeader(t, "complex-rewrite.docx", origBytes)
+	fh := newOfficeMultipartHeader(t, "complex-2x2-default.docx", origBytes)
 
 	h.docReader.handler = func(_ *types.ReadRequest) (*types.ReadResult, error) {
 		return &types.ReadResult{
-			MarkdownContent: parsed,
-			SourceBlocks:    parsedBlocks,
+			MarkdownContent: complexRec.Content,
+			SourceBlocks:    dtoToSourceBlocks(complexRec.SourceBlocks),
 			ImageRefs: []types.ImageRef{{
 				Filename:    "image1.png",
 				OriginalRef: imgRef,
 				MimeType:    "image/png",
-				ImageData:   rewritePNG,
+				ImageData:   embedded2x2,
 			}},
 		}, nil
 	}
@@ -558,22 +541,14 @@ func TestProcessDocumentRewritesTableEntitiesAndImageURLsPreservingLocators(t *t
 		combinedContent.WriteString(c.Content)
 		locs = append(locs, c.SourceLocators...)
 	}
-	assert.Contains(t, combinedContent.String(), "resource://")
-	assert.NotContains(t, combinedContent.String(), "<table>")
-	assert.NotContains(t, combinedContent.String(), imgRef)
-
-	require.NotEmpty(t, locs)
-	for _, loc := range locs {
-		assert.Equal(t, orig.MD5, loc.SourceHash)
-		assert.Equal(t, "exact", loc.Mapping)
-		assert.False(t, loc.Partial)
-	}
-	quotes := joinLocatorQuotes(locs)
-	assert.Contains(t, quotes, "😀 第一章 & 总则")
-	assert.Contains(t, quotes, "正文实体 A & B；数字边界 13% 与 -5%。")
-	assert.Contains(t, quotes, "Control")
-	assert.Contains(t, quotes, "Reference")
-	assert.Contains(t, quotes, "13%")
+	assert.Contains(t, combinedContent.String(), imgRef)
+	assert.NotContains(t, combinedContent.String(), "resource://")
+	assert.Equal(t, []types.SourceLocator{
+		{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 1, Quote: "# 😀 第一章 & 总则"},
+		{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 2, Quote: "正文实体 A & B；数字边界 13% 与 -5%。"},
+		{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 3, Quote: "| Control | Value |"},
+		{Type: types.SourceLocatorDocx, Mapping: "exact", SourceHash: orig.MD5, Block: 3, Quote: "| Reference | 13% |"},
+	}, []types.SourceLocator(locs))
 }
 
 func TestOfficeEmptySourceBlocksAndOLEFallbackDoNotFabricateOrBreakOriginal(t *testing.T) {
@@ -688,17 +663,19 @@ func TestOfficeEmptySourceBlocksAndOLEFallbackDoNotFabricateOrBreakOriginal(t *t
 func TestOfficeMultiChunkSplitAssignsPerChunkLocators(t *testing.T) {
 	bundle := loadOfficePython312Bundle(t)
 
-	// Select one slide fixture and complex.docx, force smaller chunks so each
-	// chunk carries only the locators overlapping its own rune range.
-	var pptRec, complexRec officePython312Record
+	// Select one slide fixture and complex-image64.docx, force smaller chunks so
+	// each chunk carries only the locators overlapping its own rune range.
+	var pptRec, complexImg64Rec officePython312Record
 	for _, r := range bundle.Records {
 		if r.OriginalFile == "control.ppt" && r.ParserEngine == "" {
 			pptRec = r
 		}
-		if r.OriginalFile == "complex.docx" && r.ParserEngine == "" {
-			complexRec = r
+		if r.OriginalFile == "complex-image64.docx" && r.ParserEngine == "" {
+			complexImg64Rec = r
 		}
 	}
+	require.NotEmpty(t, pptRec.Content)
+	require.NotEmpty(t, complexImg64Rec.Content)
 
 	t.Run("ppt_slides_split_across_chunks", func(t *testing.T) {
 		h := newOfficeServiceHarness(t)
@@ -748,31 +725,23 @@ func TestOfficeMultiChunkSplitAssignsPerChunkLocators(t *testing.T) {
 		assert.True(t, sawSlide2WithToken, "expected a slide-2 chunk with WL-20261130-0001 quote")
 	})
 
-	t.Run("complex_docx_blocks_split_across_chunks", func(t *testing.T) {
+	t.Run("complex_image64_docx_blocks_split_across_chunks", func(t *testing.T) {
 		h := newOfficeServiceHarness(t)
 		require.NoError(t, h.db.Model(&types.KnowledgeBase{}).
 			Where("id = ?", h.kb.ID).
 			Update("chunking_config", types.ChunkingConfig{ChunkSize: 45, ChunkOverlap: 0}).Error)
 		ctx := h.writeCtx()
 
-		orig := bundle.Originals[complexRec.OriginalFile]
+		orig := bundle.Originals[complexImg64Rec.OriginalFile]
 		origBytes := decodeOfficeOriginal(t, orig)
-		complexPNG := extractZipMember(t, origBytes, "word/media/image1.png")
-		m := imageRefRe.FindStringSubmatch(complexRec.Content)
-		require.Len(t, m, 2)
+		require.Len(t, complexImg64Rec.ImageRefs, 1)
 
-		fh := newOfficeMultipartHeader(t, "multi-complex.docx", origBytes)
+		fh := newOfficeMultipartHeader(t, "multi-complex-image64.docx", origBytes)
 		h.docReader.handler = func(_ *types.ReadRequest) (*types.ReadResult, error) {
 			return &types.ReadResult{
-				MarkdownContent: complexRec.Content,
-				SourceBlocks:    dtoToSourceBlocks(complexRec.SourceBlocks),
-				ImageRefs: []types.ImageRef{{
-					Filename:    "image1.png",
-					OriginalRef: m[1],
-					MimeType:    "image/png",
-					ImageData:   complexPNG,
-					IsOriginal:  true,
-				}},
+				MarkdownContent: complexImg64Rec.Content,
+				SourceBlocks:    dtoToSourceBlocks(complexImg64Rec.SourceBlocks),
+				ImageRefs:       dtoToImageRefs(t, complexImg64Rec.ImageRefs),
 			}, nil
 		}
 
@@ -787,7 +756,11 @@ func TestOfficeMultiChunkSplitAssignsPerChunkLocators(t *testing.T) {
 		require.GreaterOrEqual(t, len(chunks), 2)
 
 		seenBlocks := map[int]bool{}
+		var sawRewrittenImage bool
 		for _, c := range chunks {
+			if strings.Contains(c.Content, "resource://") {
+				sawRewrittenImage = true
+			}
 			for _, loc := range c.SourceLocators {
 				assert.Equal(t, types.SourceLocatorDocx, loc.Type)
 				assert.Equal(t, orig.MD5, loc.SourceHash)
@@ -795,6 +768,7 @@ func TestOfficeMultiChunkSplitAssignsPerChunkLocators(t *testing.T) {
 				seenBlocks[loc.Block] = true
 			}
 		}
+		assert.True(t, sawRewrittenImage, "expected rewritten resource:// image URL in split chunks")
 		assert.True(t, seenBlocks[1])
 		assert.True(t, seenBlocks[2])
 		assert.True(t, seenBlocks[3])

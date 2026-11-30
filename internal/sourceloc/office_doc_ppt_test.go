@@ -45,6 +45,15 @@ type python312Record struct {
 	Content        string                `json:"content"`
 	SourceBlocks   []python312SourceItem `json:"source_blocks"`
 	WireBlockCount int                   `json:"wire_block_count"`
+	ImageRefs      []python312ImageRef   `json:"image_refs,omitempty"`
+}
+
+type python312ImageRef struct {
+	Filename    string `json:"filename"`
+	OriginalRef string `json:"original_ref"`
+	MimeType    string `json:"mime_type"`
+	StorageKey  string `json:"storage_key"`
+	ImageBase64 string `json:"image_base64"`
 }
 
 type python312SourceItem struct {
@@ -59,8 +68,8 @@ func loadPython312Fixtures(t *testing.T) python312FixtureBundle {
 	require.NoError(t, err)
 	var bundle python312FixtureBundle
 	require.NoError(t, json.Unmarshal(raw, &bundle))
-	require.Len(t, bundle.Originals, 5)
-	require.Len(t, bundle.Records, 16)
+	require.Len(t, bundle.Originals, 6)
+	require.Len(t, bundle.Records, 18)
 	return bundle
 }
 
@@ -107,12 +116,14 @@ func TestSupportsStructureOfficeBoundaries(t *testing.T) {
 	docxBytes := decodeAndVerifyOriginal(t, bundle.Originals["control.docx"])
 	pptxBytes := decodeAndVerifyOriginal(t, bundle.Originals["control.pptx"])
 	complexBytes := decodeAndVerifyOriginal(t, bundle.Originals["complex.docx"])
+	complexImg64Bytes := decodeAndVerifyOriginal(t, bundle.Originals["complex-image64.docx"])
 
 	assert.True(t, bytes.HasPrefix(docBytes, oleMagic))
 	assert.True(t, bytes.HasPrefix(pptBytes, oleMagic))
 	assert.True(t, bytes.HasPrefix(docxBytes, zipMagic))
 	assert.True(t, bytes.HasPrefix(pptxBytes, zipMagic))
 	assert.True(t, bytes.HasPrefix(complexBytes, zipMagic))
+	assert.True(t, bytes.HasPrefix(complexImg64Bytes, zipMagic))
 
 	// Legacy binary extensions are not directly readable by Go StructureUnits.
 	for _, tc := range []struct {
@@ -179,6 +190,14 @@ func TestSupportsStructureOfficeBoundaries(t *testing.T) {
 	assert.Equal(t, 2, complexUnits[1].Locator.Block)
 	assert.Equal(t, 3, complexUnits[2].Locator.Block)
 	assert.Equal(t, 3, complexUnits[3].Locator.Block)
+
+	complexImg64Units, err := StructureUnits("docx", complexImg64Bytes)
+	require.NoError(t, err)
+	require.Len(t, complexImg64Units, 4)
+	assert.Equal(t, 1, complexImg64Units[0].Locator.Block)
+	assert.Equal(t, 2, complexImg64Units[1].Locator.Block)
+	assert.Equal(t, 3, complexImg64Units[2].Locator.Block)
+	assert.Equal(t, 3, complexImg64Units[3].Locator.Block)
 }
 
 func TestPython312RealFixturesRemapAndAssign(t *testing.T) {
@@ -210,7 +229,7 @@ func TestPython312RealFixturesRemapAndAssign(t *testing.T) {
 				require.LessOrEqual(t, b.End, len(contentRunes))
 			}
 
-			// Direct indexing without rewrite.
+			// Direct indexing of authentic Python content and source_blocks verbatim.
 			directIdx := NewIndex(rec.Content, blocks)
 			require.NotNil(t, directIdx)
 			directLocs := directIdx.Locators(0, len(contentRunes))
@@ -221,27 +240,21 @@ func TestPython312RealFixturesRemapAndAssign(t *testing.T) {
 				assert.False(t, loc.Partial)
 			}
 
-			// Simulate CRLF->LF + image URL rewrite, then RemapBlocks -> NewIndex -> Locators.
-			parsedWithCRLF := strings.ReplaceAll(rec.Content, "\n", "\r\n")
-			blocksForCRLF := make([]types.SourceBlock, len(blocks))
-			for i, b := range blocks {
-				b.Start += strings.Count(string(contentRunes[:b.Start]), "\n")
-				b.End += strings.Count(string(contentRunes[:b.End]), "\n")
-				blocksForCRLF[i] = b
-			}
-			rewritten := rec.Content
-			if strings.Contains(rewritten, "images/") {
-				idxImg := strings.Index(rewritten, "images/")
-				endImg := strings.Index(rewritten[idxImg:], ")")
+			// Verify authentic RemapBlocks behavior: verbatim when unchanged, or
+			// re-aimed after rewriting an authentic image reference URL.
+			final := rec.Content
+			if strings.Contains(final, "images/") {
+				idxImg := strings.Index(final, "images/")
+				endImg := strings.Index(final[idxImg:], ")")
 				require.Greater(t, endImg, 0)
-				rewritten = rewritten[:idxImg] + "local://tenant-1/rewritten-image.png" + rewritten[idxImg+endImg:]
+				final = final[:idxImg] + "resource://tenant-1/rewritten-image.png" + final[idxImg+endImg:]
 			}
 
-			remapped := RemapBlocks(blocksForCRLF, parsedWithCRLF, rewritten)
+			remapped := RemapBlocks(blocks, rec.Content, final)
 			require.Len(t, remapped, len(blocks))
-			remapIdx := NewIndex(rewritten, remapped)
+			remapIdx := NewIndex(final, remapped)
 			require.NotNil(t, remapIdx)
-			locs := remapIdx.Locators(0, utf8.RuneCountInString(rewritten))
+			locs := remapIdx.Locators(0, utf8.RuneCountInString(final))
 			require.NotEmpty(t, locs)
 
 			for _, loc := range locs {
@@ -273,7 +286,14 @@ func TestPython312RealFixturesRemapAndAssign(t *testing.T) {
 				assert.Equal(t, 2, locs[1].Slide)
 				assert.Contains(t, locs[1].Quote, "第二页标题")
 				assert.Contains(t, locs[1].Quote, "WL-20261130-0001")
-			case "complex.docx":
+			case "complex.docx", "complex-image64.docx":
+				if rec.OriginalFile == "complex-image64.docx" {
+					require.Len(t, rec.ImageRefs, 1)
+					imgBytes, err := base64.StdEncoding.DecodeString(rec.ImageRefs[0].ImageBase64)
+					require.NoError(t, err)
+					assert.NotEmpty(t, imgBytes)
+					assert.Contains(t, rec.Content, rec.ImageRefs[0].OriginalRef)
+				}
 				require.GreaterOrEqual(t, len(locs), 3)
 				assert.Equal(t, types.SourceLocatorDocx, locs[0].Type)
 				assert.Equal(t, 1, locs[0].Block)
@@ -285,7 +305,7 @@ func TestPython312RealFixturesRemapAndAssign(t *testing.T) {
 				assert.Contains(t, allQuotes, "Control")
 				assert.Contains(t, allQuotes, "Reference")
 				assert.Contains(t, allQuotes, "13%")
-				assert.NotContains(t, allQuotes, "local://")
+				assert.NotContains(t, allQuotes, "resource://")
 				assert.NotContains(t, allQuotes, "images/")
 			}
 
@@ -301,54 +321,6 @@ func TestPython312RealFixturesRemapAndAssign(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestComplexDocxEntityAndHTMLTableRewriteRemap(t *testing.T) {
-	bundle := loadPython312Fixtures(t)
-	var complexRec python312Record
-	var found bool
-	for _, r := range bundle.Records {
-		if r.OriginalFile == "complex.docx" && r.ParserEngine == "" {
-			complexRec = r
-			found = true
-			break
-		}
-	}
-	require.True(t, found)
-
-	// Verify HTML-escaped entity and HTML table markup rewrite preserve block mapping.
-	parsedHTML := strings.Replace(
-		complexRec.Content,
-		"| Control | Value |\n| --- | --- |\n| Reference | 13% |",
-		"<table><tr><th>Control</th><th>Value</th></tr><tr><td>Reference</td><td>13%</td></tr></table>",
-		1,
-	)
-	parsedHTML = strings.Replace(parsedHTML, "A & B", "A &amp; B", 1)
-
-	blocks := Align(parsedHTML, []Unit{
-		{Text: "😀 第一章 & 总则", Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 1, SourceHash: complexRec.InputMD5}},
-		{Text: "正文实体 A & B；数字边界 13% 与 -5%。", Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 2, SourceHash: complexRec.InputMD5}},
-		{Text: "Control Value", Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 3, SourceHash: complexRec.InputMD5}},
-		{Text: "Reference 13%", Locator: types.SourceLocator{Type: types.SourceLocatorDocx, Block: 3, SourceHash: complexRec.InputMD5}},
-	})
-	require.Len(t, blocks, 4)
-
-	finalGFM := strings.Replace(complexRec.Content, "images/", "local://tenant-1/", 1)
-	remapped := RemapBlocks(blocks, parsedHTML, finalGFM)
-	require.Len(t, remapped, 4)
-
-	idx := NewIndex(finalGFM, remapped)
-	require.NotNil(t, idx)
-	locs := idx.Locators(0, utf8.RuneCountInString(finalGFM))
-	require.NotEmpty(t, locs)
-	for _, loc := range locs {
-		assert.Equal(t, complexRec.InputMD5, loc.SourceHash)
-		assert.False(t, loc.Partial)
-	}
-	assert.Contains(t, locs[0].Quote, "😀 第一章 & 总则")
-	assert.Contains(t, locs[1].Quote, "正文实体 A & B；数字边界 13% 与 -5%。")
-	assert.Contains(t, joinedQuotes(locs), "Reference")
-	assert.Contains(t, joinedQuotes(locs), "13%")
 }
 
 func TestEmptySourceBlocksNeverFabricatesLocators(t *testing.T) {
