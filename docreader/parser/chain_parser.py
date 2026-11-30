@@ -7,7 +7,7 @@ This module provides two chain-of-responsibility pattern implementations for doc
 """
 
 import logging
-from typing import Dict, List, Tuple, Type
+from typing import Callable, Dict, List, Tuple, Type
 
 from docreader.models.document import Document
 from docreader.parser.base_parser import BaseParser
@@ -149,6 +149,20 @@ class PipelineParser(BaseParser):
             Document: Final document after processing through all parsers,
                      with accumulated images from all stages
         """
+        return self._run_pipeline(content)
+
+    def _run_pipeline(
+        self,
+        content: bytes,
+        *,
+        on_stage: Callable[[BaseParser, Document], None] | None = None,
+        finalize: Callable[[Document], Document] | None = None,
+    ) -> Document:
+        """Run the shared stage loop with optional call-local hooks.
+
+        Hooks let specialized pipelines observe intermediate results or align
+        final output without duplicating stage execution and accumulation.
+        """
         # Accumulate images and metadata from all parsers
         images: Dict[str, str] = {}
         metadata: Dict = {}
@@ -158,6 +172,8 @@ class PipelineParser(BaseParser):
             logger.info(f"PipelineParser: using parser {p.__class__.__name__}")
             # Parse content with current parser
             next_document = p.parse_into_text(content)
+            if on_stage is not None:
+                on_stage(p, next_document)
             if (
                 previous_document is not None
                 and previous_document.source_blocks
@@ -180,6 +196,8 @@ class PipelineParser(BaseParser):
         # Merge all accumulated images and metadata into final document
         document.images.update(images)
         document.metadata.update(metadata)
+        if finalize is not None:
+            document = finalize(document)
         return document
 
     @classmethod

@@ -2,12 +2,14 @@
 
 import json
 import unittest
+from html import unescape
 from io import BytesIO
 from unittest.mock import patch
 
 from docx import Document as WordDocument
 from pptx import Presentation
 from pptx.util import Inches
+from PIL import Image
 
 from docreader.models.document import Document
 from docreader.parser.base_parser import BaseParser
@@ -51,6 +53,24 @@ def _make_pptx_bytes() -> bytes:
     buf = BytesIO()
     pres.save(buf)
     return buf.getvalue()
+
+
+def _make_complex_docx_bytes() -> bytes:
+    doc = WordDocument()
+    doc.add_heading("😀 第一章 & 总则", level=1)
+    doc.add_paragraph("正文实体 A & B；数字边界 13% 与 -5%。")
+    table = doc.add_table(rows=2, cols=2)
+    for cell, value in zip(table.rows[0].cells, ("Control", "Value")):
+        cell.text = value
+    for cell, value in zip(table.rows[1].cells, ("Reference", "13%")):
+        cell.text = value
+    image = Image.new("RGB", (2, 2), color=(20, 60, 100))
+    image_bytes = BytesIO()
+    image.save(image_bytes, format="PNG")
+    doc.add_picture(BytesIO(image_bytes.getvalue()), width=Inches(0.1))
+    output = BytesIO()
+    doc.save(output)
+    return output.getvalue()
 
 
 def _assert_valid_wire_blocks(test: unittest.TestCase, doc: Document, expected_type: str):
@@ -220,7 +240,11 @@ class OfficeParserLocatorsTest(unittest.TestCase):
         self.assertEqual(doc.content, "plain antiword text")
         self.assertEqual(doc.source_blocks, [])
 
-        empty_doc = DocxParser(file_type="docx").parse_into_text(b"corrupt-not-zip")
+        with self.assertLogs("docreader.parser.docx_parser", level="ERROR") as logs:
+            empty_doc = DocxParser(file_type="docx").parse_into_text(
+                b"corrupt-not-zip"
+            )
+        self.assertTrue(any("Failed to load DOCX document" in line for line in logs.output))
         self.assertEqual(empty_doc.content, "")
         self.assertEqual(empty_doc.source_blocks, [])
 
@@ -260,6 +284,122 @@ class OfficeParserLocatorsTest(unittest.TestCase):
             )
         finally:
             stream.close()
+
+    def test_complex_ooxml_runs_through_public_stream_and_wire_after_markdown_rewrites(self):
+        stream = Parser().parse_file_stream(
+            "complex.docx", "docx", _make_complex_docx_bytes()
+        )
+        try:
+            document = stream.document
+            content = document.content
+            blocks = document.source_blocks
+            self.assertIn("😀", content)
+            self.assertIn("第一章", content)
+            self.assertTrue(document.images)
+            self.assertNotIn("_office_source", document.metadata)
+            self.assertNotIn("data:image/png;base64,", content)
+            self.assertTrue(blocks)
+            self.assertTrue(
+                all(0 <= b["start"] < b["end"] <= len(content) for b in blocks)
+            )
+            located = "\n".join(
+                unescape(content[b["start"]:b["end"]]) for b in blocks
+            )
+            self.assertIn("第一章 & 总则", located)
+            self.assertIn("正文实体 A & B", located)
+            self.assertIn("数字边界 13% 与 -5%", located)
+            self.assertIn("Reference", located)
+            self.assertEqual(len(source_blocks_to_proto(document)), len(blocks))
+        finally:
+            stream.close()
+
+    def test_docx_engine_instance_clears_valid_empty_and_bad_zip_results(self):
+        parser = MarkitdownParser(file_name="state.docx", file_type="docx")
+        valid = parser.parse_into_text(_make_docx_bytes())
+        self.assertTrue(valid.source_blocks)
+
+        empty_bytes = BytesIO()
+        WordDocument().save(empty_bytes)
+        with self.assertLogs("bs4.dammit", level="WARNING") as logs:
+            empty = parser.parse_into_text(empty_bytes.getvalue())
+        self.assertTrue(
+            any("REPLACEMENT CHARACTER" in line for line in logs.output)
+        )
+        self.assertEqual(empty.source_blocks, [])
+
+        malformed = parser.parse_into_text(b"malformed zip")
+        self.assertEqual(malformed.source_blocks, [])
+
+        recovered = parser.parse_into_text(_make_docx_bytes())
+        self.assertTrue(recovered.source_blocks)
+        self.assertTrue(
+            all(
+                0 <= b["start"] < b["end"] <= len(recovered.content)
+                for b in recovered.source_blocks
+            )
+        )
+
+    def test_ppt_engine_instance_recovers_after_libreoffice_conversion_failure(self):
+        parser = MarkitdownParser(file_name="state.ppt", file_type="ppt")
+        pptx_bytes = _make_pptx_bytes()
+        valid = parser.parse_into_text(pptx_bytes)
+        self.assertTrue(valid.source_blocks)
+
+        ole_bytes = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1bad-ppt"
+        with patch(
+            "docreader.parser.ppt_convert.convert_ppt_to_pptx_bytes",
+            return_value=None,
+        ), self.assertRaisesRegex(ValueError, "LibreOffice is required"):
+            parser.parse_into_text(ole_bytes)
+
+        recovered = parser.parse_into_text(pptx_bytes)
+        self.assertTrue(recovered.source_blocks)
+        self.assertEqual(
+            sorted({b["locator"]["slide"] for b in recovered.source_blocks}),
+            [1, 2],
+        )
+
+    def test_doc_parser_restores_nested_file_types_after_success_and_conversion_failure(self):
+        parser = DocParser(file_name="state.doc", file_type="doc")
+        legacy = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1legacy-doc"
+        converted = _make_docx_bytes()
+
+        def file_types(root):
+            return [root.file_type] + [
+                value
+                for child in getattr(root, "_parsers", ())
+                for value in file_types(child)
+            ]
+
+        expected_types = file_types(parser)
+        with patch.object(
+            DocParser,
+            "_try_convert_doc_to_docx",
+            side_effect=[converted, None, converted],
+        ) as convert, patch.object(
+            DocParser,
+            "_parse_with_antiword",
+            return_value=Document(content=""),
+        ) as antiword:
+            first = parser.parse_into_text(legacy)
+            self.assertTrue(first.source_blocks)
+            self.assertEqual(file_types(parser), expected_types)
+
+            with self.assertLogs("docreader.parser.doc_parser", level="WARNING") as logs:
+                failed = parser.parse_into_text(legacy)
+            self.assertEqual(failed.source_blocks, [])
+            self.assertEqual(failed.content, "")
+            self.assertEqual(file_types(parser), expected_types)
+            self.assertTrue(
+                any("Failed to parse DOC" in line for line in logs.output)
+            )
+
+            third = parser.parse_into_text(legacy)
+            self.assertTrue(third.source_blocks)
+            self.assertEqual(file_types(parser), expected_types)
+
+        self.assertEqual(convert.call_count, 3)
+        antiword.assert_called_once()
 
     def test_valid_then_corrupt_request_does_not_retain_source_blocks(self):
         parser = Parser()

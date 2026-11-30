@@ -7,7 +7,7 @@ from markitdown import MarkItDown
 from docreader.config import CONFIG
 from docreader.models.document import Document
 from docreader.parser.base_parser import BaseParser
-from docreader.parser.chain_parser import PipelineParser, _source_blocks_fit_content
+from docreader.parser.chain_parser import PipelineParser
 from docreader.parser.concurrency import parser_worker_limit
 from docreader.parser.csv_converter import EscapedCSVConverter
 from docreader.parser.docx_merge import fill_vertical_merged_cells_docx
@@ -23,7 +23,6 @@ from docreader.parser.xlsx_repair import (
     sanitize_xlsx_styles,
     strip_unreadable_ranges_xlsx,
 )
-from docreader.utils import endecode
 from docreader.utils.tempfile import TempFileContext
 
 logger = logging.getLogger(__name__)
@@ -205,42 +204,25 @@ class MarkitdownParser(PipelineParser):
 
     def parse_into_text(self, content: bytes) -> Document:
         """Run MarkItDown and Markdown as a pipeline, then align against final text."""
-        images: dict[str, str] = {}
-        metadata: dict = {}
-        document = Document()
-        office_bytes = None
-        office_type = None
-        previous_document = None
+        office_source: tuple[bytes, str] | None = None
 
-        for index, parser in enumerate(self._parsers):
-            document = parser.parse_into_text(content)
-            if index == 0:
+        def capture_office_source(parser: BaseParser, document: Document) -> None:
+            nonlocal office_source
+            if isinstance(parser, StdMarkitdownParser):
                 office_source = getattr(document, "_office_source", None)
-                if office_source is not None:
-                    office_bytes, office_type = office_source
+                if hasattr(document, "_office_source"):
                     delattr(document, "_office_source")
-            if (
-                previous_document is not None
-                and previous_document.source_blocks
-                and not document.source_blocks
-            ):
-                if (
-                    document.content == previous_document.content
-                    and _source_blocks_fit_content(
-                        previous_document.source_blocks, document.content
-                    )
-                ):
-                    document.source_blocks = list(previous_document.source_blocks)
 
-            content = endecode.encode_bytes(document.content)
-            images.update(document.images)
-            metadata.update(document.metadata)
-            previous_document = document
+        def align_office_source(document: Document) -> Document:
+            if office_source is not None:
+                office_bytes, office_type = office_source
+                document.source_blocks = office_source_blocks(
+                    office_bytes, office_type, document.content
+                )
+            return document
 
-        if office_bytes is not None and office_type is not None:
-            document.source_blocks = office_source_blocks(
-                office_bytes, office_type, document.content
-            )
-        document.images.update(images)
-        document.metadata.update(metadata)
-        return document
+        return self._run_pipeline(
+            content,
+            on_stage=capture_office_source,
+            finalize=align_office_source,
+        )
