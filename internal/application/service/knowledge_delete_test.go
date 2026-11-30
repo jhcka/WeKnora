@@ -77,3 +77,21 @@ func TestKnowledgeDeleteReportsWikiSourceLookupFailure(t *testing.T) {
 	require.Contains(t, row.ErrorMessage, listErr.Error())
 	require.Empty(t, f.files.deleted)
 }
+
+func TestFailedCleanupDoesNotRestoreRetiredDatasourceRow(t *testing.T) {
+	f := newDocumentWriteFixture(t)
+	f.kbs.values["kb"].IndexingStrategy.WikiEnabled = true
+	f.svc.wikiRepo = deleteWikiListFailureRepo{err: errors.New("wiki database unavailable")}
+	plan, err := f.svc.planKnowledgeDelete(f.ctx, []string{"doc"})
+	require.NoError(t, err)
+	require.NoError(t, f.repo.DeleteKnowledgeList(f.ctx, 7, []string{"doc"}))
+	plan.rowsDeleted = true // Data-source replacement committed this tombstone before cleanup.
+
+	err = f.svc.executeKnowledgeDelete(plan, true)
+	require.ErrorContains(t, err, "wiki database unavailable")
+	_, err = f.repo.GetKnowledgeByID(f.ctx, 7, "doc")
+	require.Error(t, err, "failed cleanup must not resurrect the retired version")
+	var tombstone types.Knowledge
+	require.NoError(t, f.db.Unscoped().Where("tenant_id = ? AND id = ?", 7, "doc").First(&tombstone).Error)
+	require.True(t, tombstone.DeletedAt.Valid)
+}

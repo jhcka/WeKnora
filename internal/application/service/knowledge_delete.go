@@ -577,19 +577,19 @@ func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, sin
 	// which chunk_refs belonged to each source document. Do not continue to
 	// delete the source when Wiki cleanup has not been confirmed.
 	var wikiCleanupErr error
+	var wikiCleanupIDs []string
 	for _, knowledge := range knowledgeList {
 		kb := knowledgeBases[knowledge.KnowledgeBaseID]
 		if kb != nil && kb.IsWikiEnabled() {
 			if err := s.cleanupWikiOnKnowledgeDelete(ctx, knowledge); err != nil {
 				wikiCleanupErr = errors.Join(wikiCleanupErr, fmt.Errorf("clean Wiki sources for knowledge %s: %w", knowledge.ID, err))
+				wikiCleanupIDs = append(wikiCleanupIDs, knowledge.ID)
 			}
 		}
 	}
 	if wikiCleanupErr != nil {
 		wikiCleanupErr = errors.Join(wikiCleanupErr, wg.Wait())
-		return errors.Join(wikiCleanupErr, s.repo.RestoreKnowledgeAfterDeleteFailure(
-			ctx, tenantInfo.ID, ids, wikiCleanupErr.Error(),
-		))
+		return s.surfaceKnowledgeDeleteFailure(plan, wikiCleanupErr, wikiCleanupIDs)
 	}
 
 	// 4. Delete all chunks associated with this knowledge
@@ -633,6 +633,7 @@ func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, sin
 		}
 	}
 	var fileCleanupErr error
+	var fileCleanupIDs []string
 	for _, knowledge := range knowledgeList {
 		if knowledge.FilePath == "" {
 			continue
@@ -640,18 +641,17 @@ func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, sin
 		fSvc := kbFileServices[knowledge.KnowledgeBaseID]
 		if fSvc == nil {
 			fileCleanupErr = errors.Join(fileCleanupErr, fmt.Errorf("no file service for knowledge %s", knowledge.ID))
+			fileCleanupIDs = append(fileCleanupIDs, knowledge.ID)
 			continue
 		}
 		if err := fSvc.DeleteFile(ctx, knowledge.FilePath); err != nil {
 			fileCleanupErr = errors.Join(fileCleanupErr,
 				fmt.Errorf("delete imported copy for knowledge %s: %w", knowledge.ID, err))
+			fileCleanupIDs = append(fileCleanupIDs, knowledge.ID)
 		}
 	}
 	if fileCleanupErr != nil {
-		restoreErr := s.repo.RestoreKnowledgeAfterDeleteFailure(
-			ctx, tenantInfo.ID, ids, fileCleanupErr.Error(),
-		)
-		return errors.Join(fileCleanupErr, restoreErr)
+		return s.surfaceKnowledgeDeleteFailure(plan, fileCleanupErr, fileCleanupIDs)
 	}
 
 	storageAdjust := int64(0)
@@ -702,6 +702,20 @@ func (s *knowledgeService) executeKnowledgeDelete(plan *knowledgeDeletePlan, sin
 			"knowledge", "", types.AuditOutcomeSuccess, details)
 	}
 	return nil
+}
+
+func (s *knowledgeService) surfaceKnowledgeDeleteFailure(
+	plan *knowledgeDeletePlan, cleanupErr error, failedIDs []string,
+) error {
+	if plan.rowsDeleted {
+		// A data-source replacement has already retired this row in the same
+		// transaction that inserted its successor. Preserve that tombstone.
+		return cleanupErr
+	}
+	tenantInfo, _ := types.TenantInfoFromContext(plan.ctx)
+	return errors.Join(cleanupErr, s.repo.RestoreKnowledgeAfterDeleteFailure(
+		plan.ctx, tenantInfo.ID, failedIDs, cleanupErr.Error(),
+	))
 }
 
 func (s *knowledgeService) cleanupKnowledgeResources(ctx context.Context, knowledge *types.Knowledge) error {

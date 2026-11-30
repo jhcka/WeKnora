@@ -151,9 +151,10 @@ func TestDataSourceReplacementCleanupFailureKeepsCommittedReplacement(t *testing
 	h, db, chunks, queue := datasourceReplacementFixture(t)
 	chunks.err = errors.New("index cleanup unavailable")
 	ds := &DataSourceService{knowledgeService: h.svc}
-	_, err := ds.ingestItem(h.ctx, &types.DataSource{ID: "ds-1", TenantID: 7, KnowledgeBaseID: "kb-1"},
+	updated, err := ds.ingestItem(h.ctx, &types.DataSource{ID: "ds-1", TenantID: 7, KnowledgeBaseID: "kb-1"},
 		&types.FetchedItem{ExternalID: "doc-1", Content: []byte("new content"), FileName: "doc.md"}, nil)
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "index cleanup unavailable")
+	require.False(t, updated, "a committed replacement with incomplete cleanup must be reported as a failed sync item")
 	require.Equal(t, 1, queue.queued)
 	require.NotContains(t, h.store.deleted, h.original.FilePath)
 	var retired types.Knowledge

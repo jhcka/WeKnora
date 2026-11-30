@@ -154,6 +154,7 @@ type documentFileSpy struct {
 	interfaces.FileService
 	deleted      []string
 	deleteErr    error
+	deleteErrs   map[string]error
 	beforeDelete func()
 }
 
@@ -162,6 +163,9 @@ func (r *documentFileSpy) DeleteFile(_ context.Context, path string) error {
 		r.beforeDelete()
 	}
 	r.deleted = append(r.deleted, path)
+	if err := r.deleteErrs[path]; err != nil {
+		return err
+	}
 	return r.deleteErr
 }
 
@@ -659,6 +663,29 @@ func TestKnowledgeDeleteKeepsRowVisibleWhenImportedCopyRemovalFails(t *testing.T
 	require.Equal(t, types.ParseStatusFailed, row.ParseStatus)
 	require.Contains(t, row.ErrorMessage, f.files.deleteErr.Error())
 	require.Equal(t, []string{"local://7/docs/doc.md"}, f.files.deleted)
+}
+
+func TestKnowledgeDeleteRestoresOnlyCopiesThatFailedPhysicalCleanup(t *testing.T) {
+	f := newDocumentWriteFixture(t)
+	failedErr := errors.New("disk full")
+	require.NoError(t, f.db.Model(&types.Knowledge{}).Where("id = ?", "doc").Updates(map[string]any{
+		"file_path": "local://7/docs/doc.md",
+	}).Error)
+	require.NoError(t, f.db.Create(&types.Knowledge{
+		ID: "doc-2", TenantID: 7, KnowledgeBaseID: "kb", Title: "second",
+		Type: types.KnowledgeTypeManual, ParseStatus: types.ManualKnowledgeStatusDraft,
+		FilePath: "local://7/docs/doc-2.md",
+	}).Error)
+	f.files.deleteErrs = map[string]error{"local://7/docs/doc-2.md": failedErr}
+
+	err := f.svc.DeleteKnowledgeList(f.ctx, []string{"doc", "doc-2"})
+	require.ErrorIs(t, err, failedErr)
+	_, err = f.repo.GetKnowledgeByID(f.ctx, 7, "doc")
+	require.Error(t, err, "a successfully removed copy must remain retired")
+	failedRow, err := f.repo.GetKnowledgeByID(f.ctx, 7, "doc-2")
+	require.NoError(t, err)
+	require.Equal(t, types.ParseStatusFailed, failedRow.ParseStatus)
+	require.Contains(t, failedRow.ErrorMessage, failedErr.Error())
 }
 
 func TestDocumentWritesRejectMoveInProgress(t *testing.T) {

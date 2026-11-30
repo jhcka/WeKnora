@@ -119,14 +119,17 @@ func (s *knowledgeService) ReplaceKnowledgeFromDataSource(ctx context.Context, k
 	// could resurrect it). Keep the tombstone if external cleanup fails.
 	plan.rowsDeleted = true
 	plan.ctx = context.WithoutCancel(plan.ctx)
+	var retireErr error
 	if cleanupErr := s.executeKnowledgeDelete(plan, true); cleanupErr != nil {
 		logger.Warnf(plan.ctx, "Replacement committed; failed to clean retired knowledge %s: %v",
 			knowledgeID, cleanupErr)
+		retireErr = fmt.Errorf("clean retired datasource knowledge %s: %w", knowledgeID, cleanupErr)
 	} else if cleanupErr := s.repo.HardDeleteKnowledge(plan.ctx, previous.TenantID, knowledgeID); cleanupErr != nil {
 		logger.Warnf(plan.ctx, "Replacement committed; failed to remove retired knowledge %s: %v",
 			knowledgeID, cleanupErr)
+		retireErr = fmt.Errorf("remove retired datasource knowledge %s: %w", knowledgeID, cleanupErr)
 	}
-	return created, err
+	return created, errors.Join(err, retireErr)
 }
 
 // Replacement tags were inserted with the row transaction. Normal uploads keep
