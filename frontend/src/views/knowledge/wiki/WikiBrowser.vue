@@ -1457,9 +1457,10 @@ async function checkSourceRef(sourceRef: string, contextSequence: number) {
   try {
     const res = await getKnowledgeDetails(id)
     if (contextSequence !== sourceContextSequence || sourceRequestSequence.get(key) !== requestSequence) return
-    const data = (res as any)?.data ?? res
-    const resolvedId = data?.id ?? data?.knowledge_id
-    if (!data || data.success === false || resolvedId !== id) {
+    const response = res as any
+    const data = response?.data
+    if (response?.success !== true || !data || typeof data !== 'object' || Array.isArray(data) ||
+      data.success === false || data.id !== id) {
       sourceAvailabilityByKB[key] = { status: 'unavailable', ...(knownTitle ? { title: knownTitle } : {}) }
       return
     }

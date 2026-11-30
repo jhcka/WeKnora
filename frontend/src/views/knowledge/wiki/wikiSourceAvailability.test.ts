@@ -61,9 +61,51 @@ test('checks legacy source refs and requires a matching detail before marking th
   assert.equal(getKnowledgeDetails.mock.calls[0].arguments[0], 'doc-1')
   assert.equal(vm.parsedSourceRefs[0].status, 'checking')
 
-  detail.resolve({ data: { id: 'another-doc', title: 'Cached title' } })
+  detail.resolve({ success: true, data: { id: 'another-doc', title: 'Cached title' } })
   await flush()
   assert.equal(vm.parsedSourceRefs[0].status, 'unavailable', 'a title without the matching knowledge ID is not proof of availability')
+})
+
+test('only a successful detail envelope with its matching data.id authorizes a source', async t => {
+  const f = fixture(t)
+  const responses: Record<string, any> = {
+    valid: { success: true, data: { id: 'valid', title: 'Real detail' } },
+    'outer-false': { success: false, data: { id: 'outer-false', title: 'Failed operation' } },
+    'knowledge-id-only': { success: true, data: { knowledge_id: 'knowledge-id-only', title: 'Not a detail ID' } },
+    'id-missing': { success: true, data: { title: 'No detail ID' } },
+    'null-data': { success: true, id: 'null-data', title: 'Outer identity', data: null },
+  }
+  const getKnowledgeDetails = t.mock.fn(async (id: string) => responses[id])
+  const opened: string[] = []
+  const { vm } = f.component(new URL('./WikiBrowser.vue', import.meta.url), {
+    marked,
+    'vue-router': { useRouter: () => ({}), useRoute: () => ({ query: {} }) },
+    'vue-i18n': { useI18n: () => ({ t: (key: string) => key }) },
+    'tdesign-vue-next': { MessagePlugin: { error: assert.fail } },
+    '@/stores/assistant': { useAssistantStore: () => ({ visible: false }) },
+    '@/composables/useAssistantPageContext': { useAssistantPageContext() {} },
+    '@/stores/settings': { useSettingsStore: () => ({}) },
+    '@/api/wiki': {
+      getWikiIndex: async () => ({ groups: [] }), getWikiStats: async () => ({}),
+      listWikiIssues: async () => [], listWikiPages: async () => ({ pages: [], total: 0 }),
+      listWikiFolders: async () => ({ folders: [] }),
+    },
+    '@/api/knowledge-base': { getKnowledgeDetails },
+    '@/api/chat': {},
+    '@/utils/security': { sanitizeMarkdownHTML: (html: string) => html, hydrateProtectedFileImages: async () => {} },
+    '@/utils/markedLiteralTilde': literalTilde,
+    'vue-virtual-scroller': {},
+  }, { knowledgeBaseId: 'kb-a', onOpenSourceDoc: (id: string) => opened.push(id) })
+  await flush()
+
+  vm.selectedPage = page(['valid', 'outer-false', 'knowledge-id-only', 'id-missing', 'null-data'])
+  await flush()
+  await flush()
+  assert.deepEqual(vm.parsedSourceRefs.map((ref: any) => ref.status), [
+    'available', 'unavailable', 'unavailable', 'unavailable', 'unavailable',
+  ])
+  for (const ref of vm.parsedSourceRefs) vm.openSourceRef(ref)
+  assert.deepEqual(opened, ['valid'])
 })
 
 test('renders no-source status for content pages but not the index page', async t => {
@@ -129,7 +171,7 @@ test('marks a matching bare-id detail available and only then emits the original
   vm.openSourceRef(vm.parsedSourceRefs[0])
   assert.deepEqual(opened, [], 'checking source must not open')
 
-  detail.resolve({ data: { id: 'doc-1', title: 'Verified title' } })
+  detail.resolve({ success: true, data: { id: 'doc-1', title: 'Verified title' } })
   await flush()
   assert.equal(vm.parsedSourceRefs[0].status, 'available')
   assert.equal(vm.parsedSourceRefs[0].title, 'Verified title')
@@ -179,7 +221,7 @@ test('failure is safe and explicit retry can recover', async t => {
   vm.retrySourceRef(vm.parsedSourceRefs[0].sourceRef)
   await flush()
   assert.equal(vm.parsedSourceRefs[0].status, 'checking')
-  retry.resolve({ data: { id: 'doc-1', title: 'Recovered' } })
+  retry.resolve({ success: true, data: { id: 'doc-1', title: 'Recovered' } })
   await flush()
   assert.equal(vm.parsedSourceRefs[0].status, 'available')
   assert.equal(getKnowledgeDetails.mock.callCount(), 2)
@@ -188,7 +230,7 @@ test('failure is safe and explicit retry can recover', async t => {
 test('403, 404 and network failures share the safe unavailable state', async t => {
   const f = fixture(t)
   const getKnowledgeDetails = t.mock.fn(async (id: string) => {
-    if (id === 'doc-false') return { data: { id, title: 'Unsuccessful response', success: false } }
+    if (id === 'doc-false') return { success: true, data: { id, title: 'Unsuccessful response', success: false } }
     const status = id === 'doc-403' ? 403 : id === 'doc-404' ? 404 : undefined
     throw Object.assign(new Error('private backend detail'), { response: { status } })
   })
@@ -259,8 +301,8 @@ test('late response from a previously selected page cannot overwrite the current
   await flush()
   vm.selectedPage = page(['doc-b'], { id: 'page-2', slug: 'entity/two' })
   await flush()
-  requests.get('doc-a')!.resolve({ data: { id: 'doc-a', title: 'Stale A' } })
-  requests.get('doc-b')!.resolve({ data: { id: 'doc-b', title: 'Current B' } })
+  requests.get('doc-a')!.resolve({ success: true, data: { id: 'doc-a', title: 'Stale A' } })
+  requests.get('doc-b')!.resolve({ success: true, data: { id: 'doc-b', title: 'Current B' } })
   await flush()
   assert.equal(vm.parsedSourceRefs[0].id, 'doc-b')
   assert.equal(vm.parsedSourceRefs[0].title, 'Current B')
@@ -294,7 +336,7 @@ test('same-page refresh starts a fresh check instead of retaining stale availabi
 
   vm.selectedPage = page(['doc-1'])
   await flush()
-  details[0].resolve({ data: { id: 'doc-1', title: 'First verification' } })
+  details[0].resolve({ success: true, data: { id: 'doc-1', title: 'First verification' } })
   await flush()
   assert.equal(vm.parsedSourceRefs[0].status, 'available')
 
@@ -302,7 +344,7 @@ test('same-page refresh starts a fresh check instead of retaining stale availabi
   await flush()
   assert.equal(vm.parsedSourceRefs[0].status, 'checking')
   assert.equal(getKnowledgeDetails.mock.callCount(), 2)
-  details[1].resolve({ data: { id: 'doc-1', title: 'Refreshed verification' } })
+  details[1].resolve({ success: true, data: { id: 'doc-1', title: 'Refreshed verification' } })
   await flush()
   assert.equal(vm.parsedSourceRefs[0].title, 'Refreshed verification')
   assert.equal(vm.parsedSourceRefs[0].status, 'available')
@@ -342,10 +384,10 @@ test('same ref is isolated by knowledge base and an older KB response cannot win
   vm.$.props.knowledgeBaseId = 'kb-b'
   await flush()
   assert.equal(getKnowledgeDetails.mock.callCount(), 2)
-  requests[0].resolve({ data: { id: 'doc-1', title: 'KB A title' } })
+  requests[0].resolve({ success: true, data: { id: 'doc-1', title: 'KB A title' } })
   await flush()
   assert.equal(vm.parsedSourceRefs[0].status, 'checking')
-  requests[1].resolve({ data: { id: 'doc-1', title: 'KB B title' } })
+  requests[1].resolve({ success: true, data: { id: 'doc-1', title: 'KB B title' } })
   await flush()
   assert.equal(vm.parsedSourceRefs[0].title, 'KB B title')
   assert.equal(vm.parsedSourceRefs[0].status, 'available')
