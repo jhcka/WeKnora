@@ -4,8 +4,11 @@ import test from 'node:test'
 import {
   getHighlightLang,
   getPreviewMimeType,
+  hasOle2Signature,
   isKnownPreviewableExt,
+  isLegacyOfficeFallbackFile,
   isValidUTF8,
+  isWordOrPptOfficeSource,
   prettyPrintJson,
   resolveFilePreviewExt,
   resolvePreviewKind,
@@ -183,4 +186,37 @@ test('recognizes named build files with no extension', () => {
     assert.equal(getHighlightLang(ext), name.toLowerCase())
   }
   assert.equal(resolveFilePreviewExt('notes'), '')
+})
+
+test('hasOle2Signature detects exact 8-byte OLE2 magic and rejects truncated or OOXML headers', () => {
+  const ole = Uint8Array.from([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0x00, 0x00])
+  assert.equal(hasOle2Signature(ole), true)
+  assert.equal(hasOle2Signature(ole.subarray(0, 8)), true)
+  assert.equal(hasOle2Signature(ole.subarray(0, 7)), false)
+  assert.equal(hasOle2Signature(ole.subarray(0, 4)), false)
+  assert.equal(hasOle2Signature(new Uint8Array(0)), false)
+  const badTail = Uint8Array.from([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE2])
+  assert.equal(hasOle2Signature(badTail), false)
+  const zip = Uint8Array.from([0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x06, 0x00])
+  assert.equal(hasOle2Signature(zip), false)
+})
+
+test('legacy Word/PPT fallback helpers admit doc/ppt without claiming OOXML or blocking xls', () => {
+  assert.equal(resolvePreviewKind('doc'), 'unsupported')
+  assert.equal(resolvePreviewKind('ppt'), 'unsupported')
+  assert.equal(isKnownPreviewableExt('doc'), false)
+  assert.equal(isKnownPreviewableExt('ppt'), false)
+
+  assert.equal(isLegacyOfficeFallbackFile('report.doc', 'doc'), true)
+  assert.equal(isLegacyOfficeFallbackFile('deck.ppt', 'ppt'), true)
+  assert.equal(isLegacyOfficeFallbackFile('report.doc', ''), true)
+  assert.equal(isLegacyOfficeFallbackFile('deck', 'application/vnd.ms-powerpoint'), true)
+  assert.equal(isLegacyOfficeFallbackFile('sheet.xls', 'xls'), false)
+  assert.equal(isLegacyOfficeFallbackFile('modern.docx', 'docx'), false)
+
+  assert.equal(isWordOrPptOfficeSource('fake.docx', 'docx'), true)
+  assert.equal(isWordOrPptOfficeSource('fake.pptx', 'application/octet-stream'), true)
+  assert.equal(isWordOrPptOfficeSource('legacy.doc', 'application/msword'), true)
+  assert.equal(isWordOrPptOfficeSource('sheet.xls', 'xls'), false)
+  assert.equal(isWordOrPptOfficeSource('sheet.xlsx', 'xlsx'), false)
 })

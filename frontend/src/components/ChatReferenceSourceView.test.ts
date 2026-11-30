@@ -21,11 +21,17 @@ const target = resolveReferenceSource(refs, { chunkId: 'chunk-1', anchorText: '�
 async function fixture(options: { details?: Record<string, unknown>; chunk?: Record<string, unknown>; target?: ReferenceSourceTarget } = {}) {
   const props = reactive({ target: options.target || target, active: true })
   const requests: string[] = [], events: string[] = []
-  let preview: any, mounts = 0
+  let preview: any, mounts = 0, triggerLocated: ((res: unknown) => void) | undefined
   const exports: any = {}
   const Preview = defineComponent({
     props: { knowledgeId: String, fileType: String, fileName: String, locate: Object, sourceMode: Boolean, active: Boolean, toolbarTarget: Object, fillHeight: Boolean },
-    setup(p) { preview = p; mounts++; return () => h('preview') },
+    emits: ['located'],
+    setup(p, { emit }) {
+      preview = p
+      triggerLocated = (res: unknown) => emit('located', res)
+      mounts++
+      return () => h('preview')
+    },
   })
   runInNewContext(compiled, { exports, console, require(name: string) {
     if (name === 'vue') return require('vue')
@@ -64,7 +70,7 @@ async function fixture(options: { details?: Record<string, unknown>; chunk?: Rec
   const root = node()
   app.mount(root)
   await flush()
-  return { props, requests, events, preview: () => preview, mounts: () => mounts, dispose: () => app.unmount(), root }
+  return { props, requests, events, preview: () => preview, triggerLocated: (res: unknown) => triggerLocated?.(res), mounts: () => mounts, dispose: () => app.unmount(), root }
 }
 
 test('manual citation opens Markdown with raw chunk evidence even without source locators', async t => {
@@ -142,4 +148,79 @@ test('citation header shows the source knowledge base name', async t => {
   const f2 = await fixture(); t.after(f2.dispose)
   await flush()
   assert.ok(!nodeText(f2.root).includes('测试知识库'), 'no KB id, no provenance line')
+})
+
+test('legacy doc and ppt citations mount DocumentPreview through resolveMode and report unsupported status without claiming missing or matched', async t => {
+  for (const spec of [
+    { fileName: 'control.doc', fileType: 'doc', locator: { type: 'docx', block: 2, mapping: 'exact', source_hash: 'md5-doc', quote: 'Paragraph two quote' } },
+    { fileName: 'control.ppt', fileType: 'ppt', locator: { type: 'slide', slide: 2, mapping: 'exact', source_hash: 'md5-ppt', quote: 'Slide two quote' } },
+  ]) {
+    const legacyTarget: ReferenceSourceTarget = {
+      ...target,
+      knowledgeId: `kb-${spec.fileType}`,
+      knowledgeBaseId: 'kb-1',
+      knowledgeSource: 'upload',
+      fileName: spec.fileName,
+      title: spec.fileName,
+      content: spec.locator.quote,
+    }
+    const f = await fixture({
+      target: legacyTarget,
+      details: { type: 'file', source: 'upload', file_type: spec.fileType, file_name: spec.fileName, file_hash: spec.locator.source_hash },
+      chunk: { knowledge_id: legacyTarget.knowledgeId, content: spec.locator.quote, source_locators: [spec.locator] },
+    })
+    t.after(f.dispose)
+    assert.deepEqual(f.events, [], `${spec.fileType} citation must mount fallback instead of emitting unavailable`)
+    const preview = f.preview()
+    assert.ok(preview, `${spec.fileType} must mount DocumentPreview`)
+    assert.equal(preview.knowledgeId, legacyTarget.knowledgeId)
+    assert.equal(preview.fileName, spec.fileName)
+    assert.equal(preview.fileType, spec.fileType)
+    assert.equal(preview.locate.unavailable, false)
+    assert.deepEqual(preview.locate.locators, [spec.locator])
+
+    f.triggerLocated({ found: false, precise: false, reason: 'legacy-office-unsupported' })
+    await flush()
+    const rendered = nodeText(f.root)
+    assert.ok(rendered.includes('preview.legacyOfficeStatus'), `expected legacyOfficeStatus in ${rendered}`)
+    assert.ok(!rendered.includes('chat.referenceSourceNotFound'), 'must not claim quote missing in original')
+    assert.ok(!rendered.includes('chat.referenceSourceExact'), 'must not claim exact match')
+  }
+})
+
+test('invalidated legacy doc citation stays unavailable and stale even when child reports legacy-office-unsupported', async t => {
+  const legacyTarget: ReferenceSourceTarget = {
+    ...target,
+    knowledgeId: 'kb-doc-stale',
+    knowledgeBaseId: 'kb-1',
+    knowledgeSource: 'upload',
+    fileName: 'control.doc',
+    title: 'control.doc',
+    content: 'Old quote',
+  }
+  for (const caseOpts of [
+    {
+      name: 'source_hash mismatch',
+      details: { type: 'file', source: 'upload', file_type: 'doc', file_name: 'control.doc', file_hash: 'new-md5' },
+      chunk: { knowledge_id: 'kb-doc-stale', content_revision: 0, content: 'Old quote', source_locators: [{ type: 'docx', block: 2, mapping: 'exact', source_hash: 'old-md5', quote: 'Old quote' }] },
+    },
+    {
+      name: 'edited chunk without locators',
+      details: { type: 'file', source: 'upload', file_type: 'doc', file_name: 'control.doc', file_hash: 'same-md5' },
+      chunk: { knowledge_id: 'kb-doc-stale', content_revision: 1, content: 'Edited text', source_locators: [] },
+    },
+  ]) {
+    const f = await fixture({ target: legacyTarget, ...caseOpts })
+    t.after(f.dispose)
+    const preview = f.preview()
+    assert.ok(preview, `${caseOpts.name}: should mount preview`)
+    assert.equal(preview.locate.unavailable, true, `${caseOpts.name}: locate must remain unavailable`)
+    assert.equal(preview.locate.locators.length, 0)
+    assert.equal(preview.locate.quotes.length, 0)
+    f.triggerLocated({ found: false, precise: false, reason: 'unavailable' })
+    await flush()
+    const rendered = nodeText(f.root)
+    assert.ok(rendered.includes('chat.referenceSourceStale'), `${caseOpts.name}: must stay stale`)
+    assert.ok(!rendered.includes('preview.legacyOfficeStatus'))
+  }
 })

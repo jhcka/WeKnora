@@ -233,6 +233,55 @@ const DEFAULT_EXT_BY_KIND: Record<FilePreviewKind, string> = {
 }
 
 const SNIFF_BYTES = 16384
+const OLE2_SIGNATURE = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1] as const
+export const OLE2_SIGNATURE_BYTES = OLE2_SIGNATURE.length
+const LEGACY_OFFICE_EXTS = new Set(['doc', 'ppt'])
+const WORD_OR_PPT_OFFICE_EXTS = new Set(['doc', 'docx', 'ppt', 'pptx'])
+const WORD_OR_PPT_OFFICE_MIMES = new Set([
+  'application/msword',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+])
+
+/** True when `bytes` begins with the 8-byte OLE2 Compound File Binary signature. */
+export function hasOle2Signature(bytes: Uint8Array): boolean {
+  if (!bytes || bytes.length < OLE2_SIGNATURE.length) return false
+  for (let i = 0; i < OLE2_SIGNATURE.length; i++) {
+    if (bytes[i] !== OLE2_SIGNATURE[i]) return false
+  }
+  return true
+}
+
+export function isLegacyOfficeExt(ext: string): boolean {
+  return LEGACY_OFFICE_EXTS.has(String(ext || '').trim().replace(/^\./, '').toLowerCase())
+}
+
+export function isWordOrPptOfficeExt(ext: string): boolean {
+  return WORD_OR_PPT_OFFICE_EXTS.has(String(ext || '').trim().replace(/^\./, '').toLowerCase())
+}
+
+/** True for Word/PowerPoint extensions or MIME types (excludes Excel `.xls`/`.xlsx`). */
+export function isWordOrPptOfficeSource(fileName?: string, fileType?: string): boolean {
+  const normalizedType = String(fileType || '').trim().toLowerCase()
+  if (WORD_OR_PPT_OFFICE_MIMES.has(normalizedType)) return true
+  return (
+    isWordOrPptOfficeExt(resolveFilePreviewExt(fileName, fileType)) ||
+    isWordOrPptOfficeExt(resolveFilePreviewExt(fileName))
+  )
+}
+
+/**
+ * True when a file is declared as legacy `.doc` or `.ppt` so citation panels can
+ * mount the byte-inspecting readonly fallback instead of rejecting it before preview.
+ */
+export function isLegacyOfficeFallbackFile(fileName?: string, fileType?: string): boolean {
+  const normalizedType = String(fileType || '').trim().toLowerCase()
+  if (normalizedType === 'application/msword' || normalizedType === 'application/vnd.ms-powerpoint') {
+    return true
+  }
+  return isLegacyOfficeExt(resolveFilePreviewExt(fileName, fileType))
+}
 
 /** Strip a leading dot and lowercase. Prefers an explicit type over the filename suffix. */
 export function resolveFilePreviewExt(fileName?: string, fileType?: string): string {
