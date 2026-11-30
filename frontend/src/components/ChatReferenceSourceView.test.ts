@@ -14,6 +14,7 @@ const compiled = ts.transpileModule(compileScript(descriptor, {
   id: 'reference-source-test', inlineTemplate: true,
 }).content, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
 const flush = async () => { await new Promise(resolve => setImmediate(resolve)); await nextTick() }
+const renderedText = (node: any): string => `${node.text || ''}${node.children.map(renderedText).join('')}`
 const citedMarkdown = '| Model | Flagged as AI | Judged human |\n| --- | --- | --- |\n| v2 | 11 / 210 (5%) | 95% |\n\nFlagged less than half as often as the previous release.'
 const refs = [{ id: 'chunk-1', knowledge_id: 'manual-doc', knowledge_title: 'Model card', knowledge_source: 'manual', chunk_type: 'text', content: citedMarkdown }]
 const target = resolveReferenceSource(refs, { chunkId: 'chunk-1', anchorText: '本次版本被标记的次数不到上一版本的一半。', openSource: true })!
@@ -85,6 +86,11 @@ test('manual citation opens Markdown with raw chunk evidence even without source
   assert.equal(preview.locate.sentence, target.anchorText)
   assert.equal(preview.locate.unavailable, false)
   assert.equal(preview.locate.locators.length, 0)
+})
+
+test('source header displays the exact imported document identity', async t => {
+  const f = await fixture({ target: { ...target, knowledgeId: 'version-id-12345678' } }); t.after(f.dispose)
+  assert.match(renderedText(f.root), /12345678/)
 })
 
 test('another citation in the same manual document updates location without remounting', async t => {

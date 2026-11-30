@@ -4,6 +4,7 @@
       <ArtifactFileIcon :file-name="displayName" />
       <div class="reference-source__meta-main">
         <h4 class="reference-source__title" :title="displayTitle">{{ displayTitle }}</h4>
+        <p class="reference-source__identity" :title="target.knowledgeId">ID #{{ identitySuffix }}</p>
         <p v-if="kbName" class="reference-source__kb" :title="kbName">
           <t-icon name="folder" size="14px" />{{ kbName }}
         </p>
@@ -125,6 +126,7 @@ let shownKnowledgeId = ''
 
 const displayName = computed(() => meta.fileName || props.target.fileName || props.target.title || '')
 const displayTitle = computed(() => props.target.title || meta.title || displayName.value)
+const identitySuffix = computed(() => props.target.knowledgeId.slice(-8))
 // The preview endpoint streams manual metadata.content as Markdown, even
 // though these entries have file_type="manual" and no physical file path.
 const isManual = computed(() => meta.knowledgeSource === 'manual' ||
@@ -403,6 +405,13 @@ watch(
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.reference-source__identity {
+  margin: 2px 0 0;
+  color: var(--td-text-color-secondary);
+  font-family: var(--font-family-monospace);
+  font-size: 11px;
 }
 
 .reference-source__kb {

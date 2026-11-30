@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -21,6 +22,8 @@ type createKnowledgeFileRepoStub struct {
 	createCalls      int
 	createErr        error
 	createdKnowledge *types.Knowledge
+	existingKnowledge *types.Knowledge
+	updatedColumns    []string
 }
 
 func (r *createKnowledgeFileRepoStub) CheckKnowledgeExists(
@@ -29,7 +32,15 @@ func (r *createKnowledgeFileRepoStub) CheckKnowledgeExists(
 	kbID string,
 	params *types.KnowledgeCheckParams,
 ) (bool, *types.Knowledge, error) {
+	if r.existingKnowledge != nil {
+		return true, r.existingKnowledge, nil
+	}
 	return false, nil, nil
+}
+
+func (r *createKnowledgeFileRepoStub) UpdateKnowledgeColumn(_ context.Context, _ string, column string, _ any) error {
+	r.updatedColumns = append(r.updatedColumns, column)
+	return nil
 }
 
 func (r *createKnowledgeFileRepoStub) CreateKnowledge(ctx context.Context, knowledge *types.Knowledge) error {
@@ -190,6 +201,38 @@ func TestCreateKnowledgeFromFilePersistsStoredFilePathOnCreate(t *testing.T) {
 	require.NotNil(t, repo.createdKnowledge)
 	require.Equal(t, "stored/"+knowledge.ID, repo.createdKnowledge.FilePath)
 	require.Equal(t, 1, task.calls)
+}
+
+func TestDuplicateFileImportDoesNotChangeExistingImportTimeOrCopy(t *testing.T) {
+	t.Parallel()
+
+	createdAt := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	existing := &types.Knowledge{ID: "existing", CreatedAt: createdAt}
+	repo := &createKnowledgeFileRepoStub{existingKnowledge: existing}
+	fileSvc := &createKnowledgeFileServiceStub{}
+	svc := &knowledgeService{
+		repo:      repo,
+		kbService: &createKnowledgeFileKBServiceStub{kb: &types.KnowledgeBase{ID: "kb-1"}},
+		fileSvc:   fileSvc,
+	}
+
+	knowledge, err := svc.CreateKnowledgeFromFile(
+		newCreateKnowledgeFileContext(),
+		"kb-1",
+		newMultipartFileHeader(t, "same-name.txt", "same bytes"),
+		nil,
+		nil,
+		"",
+		nil,
+		"",
+		nil,
+	)
+	var duplicate *types.DuplicateKnowledgeError
+	require.ErrorAs(t, err, &duplicate)
+	require.Equal(t, "existing", knowledge.ID)
+	require.Equal(t, createdAt, existing.CreatedAt)
+	require.Empty(t, repo.updatedColumns)
+	require.Zero(t, fileSvc.saveCalls, "a duplicate upload must not replace the stored copy")
 }
 
 // Datasource sync deletes the previous knowledge for an external_id before

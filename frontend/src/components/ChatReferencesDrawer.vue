@@ -103,6 +103,11 @@
                     <div class="reference-item__document-main">
                       <div class="reference-item__title-row">
                         <h5 class="reference-item__title" :title="item.title">{{ item.title }}</h5>
+                        <span
+                          v-if="item.identityLabel"
+                          class="reference-item__identity"
+                          :title="item.knowledgeId"
+                        >#{{ item.identityLabel }}</span>
                         <button
                           v-if="canOpenSource(item)"
                           type="button"
@@ -709,6 +714,13 @@ watch(visible, (open) => {
   gap: 8px;
   min-width: 0;
 }
+
+  .reference-item__identity {
+    flex: 0 0 auto;
+    color: var(--td-text-color-secondary);
+    font-family: var(--font-family-monospace);
+    font-size: 11px;
+  }
 
 .reference-item__title {
   flex: 1;

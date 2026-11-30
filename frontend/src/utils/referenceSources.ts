@@ -38,6 +38,8 @@ export type ReferenceListItem = {
   /** The chunk to open the original file at (summaries have no position). */
   sourceChunkId?: string
   knowledgeId?: string
+  /** Stable suffix used to distinguish same-named imported documents. */
+  identityLabel?: string
   knowledgeBaseId?: string
   content?: string
 }
@@ -189,6 +191,7 @@ function buildDocumentItem(item: KnowledgeReferenceLike, index: number): Referen
     chunkIds: item.chunk_ids,
     sourceChunkId: item.source_chunk_id,
     knowledgeId: item.knowledge_id,
+    identityLabel: item.knowledge_id ? item.knowledge_id.slice(-8) : undefined,
     knowledgeBaseId: item.knowledge_base_id,
     ...(sourceUrl ? { sourceUrl } : {}),
     snippet: truncateText(item.content || '', 220) || undefined,

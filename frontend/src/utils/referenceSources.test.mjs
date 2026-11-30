@@ -55,6 +55,15 @@ test('buildReferenceList aggregates chunks from the same document', () => {
   assert.match(items[0].content || '', /shipping rules/)
 })
 
+test('same-named documents expose distinct stable identity suffixes', () => {
+  const items = buildReferenceList([
+    { id: 'chunk-a', knowledge_id: 'version-a-1234abcd', knowledge_title: 'Policy.docx' },
+    { id: 'chunk-b', knowledge_id: 'version-b-9876fedc', knowledge_title: 'Policy.docx' },
+  ])
+
+  assert.deepEqual(items.map((item) => item.identityLabel), ['1234abcd', '9876fedc'])
+})
+
 test('buildReferenceList opens a document at its first chunk with positions', () => {
   const [item] = buildReferenceList([
     { id: 'summary', knowledge_id: 'k1', knowledge_title: 'Scan', chunk_type: 'summary', content: 'Summary' },
