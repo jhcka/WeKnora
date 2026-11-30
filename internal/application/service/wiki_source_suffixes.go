@@ -8,6 +8,7 @@ import (
 var (
 	wikiIdentifierSuffix   = regexp.MustCompile(`\b([[:alnum:]]+(?:[-_.][[:alnum:]]+)+)(?:[ \t]+(?i:rev(?:ision)?)[.]?[ \t]*([0-9]+(?:[.][0-9]+)*)|[ \t]+([a-z]{1,3})[ \t]*([。；，、！？）]))`)
 	wikiShortChineseSuffix = regexp.MustCompile(`\p{Han}([a-z]{1,3})[。；，、！？）]`)
+	wikiEvidenceBoundary   = regexp.MustCompile(`\r?\n[ \t]*\r?\n`)
 	wikiASCIIWord          = regexp.MustCompile(`[A-Za-z][A-Za-z0-9_]*`)
 )
 
@@ -32,9 +33,12 @@ func cleanWikiSourceSuffixes(content, source string) string {
 		return false
 	}
 	sourceRevisions := make(map[string]bool)
-	for _, match := range wikiIdentifierSuffix.FindAllStringSubmatch(source, -1) {
-		if match[2] != "" {
-			sourceRevisions[strings.ToLower(match[1])+"\x00"+match[2]] = true
+	for _, paragraph := range wikiEvidenceBoundary.Split(source, -1) {
+		normalized := strings.Join(strings.Fields(paragraph), " ")
+		for _, match := range wikiIdentifierSuffix.FindAllStringSubmatch(normalized, -1) {
+			if match[2] != "" {
+				sourceRevisions[strings.ToLower(match[1])+"\x00"+match[2]] = true
+			}
 		}
 	}
 	sourceWords := make(map[string]bool)

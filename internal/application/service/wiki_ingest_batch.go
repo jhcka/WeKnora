@@ -2261,7 +2261,7 @@ func (s *wikiIngestService) reduceSlugUpdatesOnce(
 			}
 			if cited != "" {
 				sourceEvidence.WriteString(cited)
-				sourceEvidence.WriteByte('\n')
+				sourceEvidence.WriteString("\n\n")
 				fmt.Fprintf(&newContentBuilder,
 					"<document>\n<title>%s</title>\n<content>\n**%s**: %s\n\n%s\n</content>\n</document>\n\n",
 					add.DocTitle, add.Item.Name, add.Item.Description, cited)
@@ -2390,9 +2390,9 @@ func (s *wikiIngestService) reduceSlugUpdatesOnce(
 			// parsed/stored, so out_links reflect real pages again.
 			updatedContent = slugHandles.decodeContent(updatedContent)
 			if sourceEvidence.Len() > 0 {
-				evidence := sourceEvidence.String() + "\n" + remainingSourcesContent.String()
+				evidence := sourceEvidence.String() + "\n\n" + remainingSourcesContent.String()
 				if len(retracts) == 0 {
-					evidence += "\n" + page.Content
+					evidence += "\n\n" + page.Content
 				}
 				updatedContent = cleanWikiSourceSuffixes(updatedContent, evidence)
 			}
