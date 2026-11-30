@@ -229,6 +229,26 @@ class PptxUnitsTest(unittest.TestCase):
 
 
 class AlignUnitsTest(unittest.TestCase):
+    def test_unmatched_inline_images_are_excluded_from_exact_ranges(self):
+        examples = (
+            ("Body text ![](images/after.png)", 1),
+            ("![](42) Body text", 2),
+        )
+        for markdown, block_number in examples:
+            with self.subTest(markdown=markdown):
+                blocks = office_locator.align_units(
+                    markdown,
+                    [{
+                        "text": "Body text",
+                        "locator": {"type": "docx", "block": block_number},
+                    }],
+                )
+                self.assertEqual(len(blocks), 1)
+                self.assertEqual(blocks[0]["locator"]["mapping"], "exact")
+                located = markdown[blocks[0]["start"]:blocks[0]["end"]]
+                self.assertIn("Body text", located)
+                self.assertNotIn("![](", located)
+
     def test_source_ranges_exclude_unmatched_image_paragraphs(self):
         image = "![](images/picture.png)"
         examples = (

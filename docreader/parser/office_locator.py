@@ -7,6 +7,7 @@ import posixpath
 import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
+from bisect import bisect_left
 from collections import Counter
 from io import BytesIO
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -440,6 +441,17 @@ def _line_lead_start(markdown: str, pos: int, floor: int) -> int:
     return start
 
 
+def _markdown_image_spans(markdown: str) -> List[Tuple[int, int]]:
+    # Use the same image syntax accepted by MarkdownImageUtil when clipping
+    # source ranges around images whose empty alt text has no normalized chars.
+    from docreader.parser.markdown_parser import MarkdownImageUtil
+
+    return [
+        match.span()
+        for match in MarkdownImageUtil().image_pattern.finditer(markdown)
+    ]
+
+
 def align_units(markdown: str, units: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """Align structural units onto ``markdown`` code point ranges."""
     if not markdown or not units:
@@ -447,6 +459,8 @@ def align_units(markdown: str, units: Sequence[Mapping[str, Any]]) -> List[Dict[
     norm_text, starts, ends = normalize_markdown_with_positions(markdown)
     if not norm_text:
         return []
+    image_spans = _markdown_image_spans(markdown)
+    image_starts = [start for start, _ in image_spans]
 
     keys = [_normalize_plain(str(u.get("text") or "")) for u in units]
     counts = Counter(keys)
@@ -488,6 +502,12 @@ def align_units(markdown: str, units: Sequence[Mapping[str, Any]]) -> List[Dict[
             continue
 
         start = _line_lead_start(markdown, starts[at], floor)
+        preceding_image = bisect_left(image_starts, starts[at]) - 1
+        if preceding_image >= 0:
+            image_start, image_end = image_spans[preceding_image]
+            if image_start < starts[at] and image_end > start:
+                start = image_end
+
         end = ends[end_norm - 1]
         line_end = markdown.find("\n", end)
         if line_end < 0:
@@ -498,6 +518,11 @@ def align_units(markdown: str, units: Sequence[Mapping[str, Any]]) -> List[Dict[
             # delimiters, emphasis markers, and similar markup) without
             # crossing an unlocated image or paragraph on a later line.
             end = line_end
+        following_image = bisect_left(image_starts, ends[end_norm - 1])
+        if following_image < len(image_spans):
+            image_start, _ = image_spans[following_image]
+            if image_start < end:
+                end = image_start
 
         if end > start:
             locator = dict(unit["locator"])
