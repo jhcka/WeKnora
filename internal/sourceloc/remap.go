@@ -273,8 +273,11 @@ func projectedVisibleText(tokens []semanticToken) (string, []int, []rune, []int)
 }
 
 func numericProjectionRangeOK(text string, runes []rune, byteOffsets []int, start, end int) bool {
-	if start < 0 || end > len(runes) || end <= start {
+	if start < 0 || end > len(runes) || end < start {
 		return false
+	}
+	if start == end {
+		return true
 	}
 	for i := start; i < end; {
 		if !isNumericProjectionRune(runes[i]) {

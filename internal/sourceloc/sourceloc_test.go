@@ -376,6 +376,31 @@ func TestRemapBlocksProjectionPreservesNumericBoundaries(t *testing.T) {
 	})
 }
 
+func TestRemapBlocksPreservesFullyOwnedImageOnlySpans(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		oldText string
+		newText string
+	}{
+		{name: "empty_alt_markdown", oldText: "![](images/a.png)", newText: "![](resource://1/a.png)"},
+		{name: "html_image_only", oldText: `<img src="images/a.png">`, newText: `<img src="resource://1/a.png">`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blocks := []types.SourceBlock{{Start: 0, End: len([]rune(tc.oldText)), Locator: types.SourceLocator{Type: types.SourceLocatorPDF, Page: 1, Mapping: "exact"}}}
+			oldLocators := NewIndex(tc.oldText, blocks).LocatorsAt(runeIndex(tc.oldText, "images/"))
+			require.Len(t, oldLocators, 1)
+			assert.Equal(t, 1, oldLocators[0].Page)
+
+			remapped := RemapBlocks(blocks, tc.oldText, tc.newText)
+			locators := NewIndex(tc.newText, remapped).LocatorsAt(runeIndex(tc.newText, "resource://"))
+			require.Len(t, locators, 1, "fully source-owned image-only spans survive pure URL rewrites")
+			assert.Equal(t, oldLocators[0], locators[0], "the rewritten image keeps its original source identity")
+			assert.Equal(t, 1, locators[0].Page)
+			assert.Equal(t, "exact", locators[0].Mapping)
+		})
+	}
+}
+
 func TestAlignPlacesUnitsInOrder(t *testing.T) {
 	md := "# 公路工程\n\n8.14.11 索夹与吊索施工应符合下列规定：\n\n1. 在满足施工需要的前提下，应减小猫道面层开孔面积。\n\n" +
 		"![图](data:image/png;base64,QUJDREVGR0g=)\n\n| 列 | 值 |\n| --- | --- |\n| 高度 | 12m |\n"
